@@ -3,7 +3,8 @@ name: Docker
 on:
   push:
     branches: [dev, main]
-    tags: ['v*.*.*']
+    # The .3 preview is promoted from the verified linux/amd64 image.
+    tags: ['v*.*.*', '!v5.7.0-extended.3']
   pull_request:
     branches: [dev, main]
   workflow_dispatch:
@@ -13,6 +14,7 @@ env:
 
 jobs:
   test:
+    if: github.ref != 'refs/tags/v5.7.0-extended.3'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
