@@ -426,9 +426,9 @@ func (m *Manager) claimRestart(cam *Camera, now time.Time, gap time.Duration) (*
 func (m *Manager) launchRestart(go2rtc *go2rtcmgr.APIClient, cam *Camera, reason string, gap time.Duration) {
 	m.log.Warn().Str("cam", cam.Name()).Str("reason", reason).Dur("next_in", gap).
 		Msg("restarting a stream with no video")
+	revision := m.streamRevision(cam)
 	safe.Go(safe.Name{"stream restart", cam.Name()}, func() {
-		m.registerStream(context.Background(), go2rtc, cam)
-		if cam.GetState() == StateStreaming && m.onStreamRestart != nil {
+		if m.registerStreamAt(context.Background(), go2rtc, cam, &revision) && m.onStreamRestart != nil {
 			m.onStreamRestart(cam, reason)
 		}
 	})

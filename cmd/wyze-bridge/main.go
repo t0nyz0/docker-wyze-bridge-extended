@@ -275,6 +275,11 @@ func main() {
 	// on this (or that got a 503 earlier) will succeed on retry.
 	camMgr.SetGo2RTCAPI(go2rtcAPI)
 	webServer.SetGo2RTCAPI(go2rtcAPI)
+	if cfg.LakeResolutionCheck && go2rtcMgr != nil && go2rtcAPI != nil {
+		safe.Go("Lake resolution check", func() {
+			monitorLakeResolution(ctx, camMgr, go2rtcAPI, go2rtcLog)
+		})
+	}
 
 	// go2rtc only ever reports a failed camera dial in its log, so
 	// route the stream= warnings back to the camera they belong to.

@@ -36,7 +36,7 @@ func (f *fakeLake) RenewLakeToken(context.Context, string, string, int) (string,
 func (f *fakeLake) Run(ctx context.Context) error { return f.run(ctx) }
 func (f *fakeLake) Close()                        { close(f.closed) }
 
-func dialLakeShim(t *testing.T, f *fakeLake, path string, header http.Header) (*websocket.Conn, *http.Response) {
+func dialLakeShim(t *testing.T, f *fakeLake, path string, header http.Header) (*Server, *websocket.Conn, *http.Response) {
 	t.Helper()
 	srv, _ := testServer(t)
 	injectCam(srv, "pan4", "HL_PAN4")
@@ -52,10 +52,10 @@ func dialLakeShim(t *testing.T, f *fakeLake, path string, header http.Header) (*
 	t.Cleanup(ts.Close)
 	conn, resp, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+path, header)
 	if err != nil {
-		return nil, resp
+		return srv, nil, resp
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	return conn, resp
+	return srv, conn, resp
 }
 
 func exchangeLakeOffer(t *testing.T, conn *websocket.Conn) lakeMessage {
@@ -83,7 +83,7 @@ func waitFor(t *testing.T, ch <-chan struct{}, what string) {
 // go2rtc closes the websocket when the last viewer leaves.
 func TestShimLakeEndsWithGo2rtc(t *testing.T) {
 	f := &fakeLake{run: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }}
-	conn, _ := dialLakeShim(t, f, "/internal/wyze/lake/pan4", nil)
+	_, conn, _ := dialLakeShim(t, f, "/internal/wyze/lake/pan4", nil)
 	if m := exchangeLakeOffer(t, conn); m.Type != "webrtc/answer" || m.Value != "the answer" {
 		t.Fatalf("reply %+v", m)
 	}
@@ -103,7 +103,7 @@ func TestShimLakeEndsWithGo2rtc(t *testing.T) {
 func TestShimLakeEndsWithSession(t *testing.T) {
 	end := make(chan struct{})
 	f := &fakeLake{run: func(context.Context) error { <-end; return errors.New("camera left") }}
-	conn, _ := dialLakeShim(t, f, "/internal/wyze/lake/pan4", nil)
+	_, conn, _ := dialLakeShim(t, f, "/internal/wyze/lake/pan4", nil)
 	exchangeLakeOffer(t, conn)
 	close(end)
 	if _, _, err := conn.ReadMessage(); err == nil {
@@ -114,7 +114,7 @@ func TestShimLakeEndsWithSession(t *testing.T) {
 
 func TestShimLakeError(t *testing.T) {
 	f := &fakeLake{err: errors.New("camera is offline")}
-	conn, _ := dialLakeShim(t, f, "/internal/wyze/lake/pan4", nil)
+	_, conn, _ := dialLakeShim(t, f, "/internal/wyze/lake/pan4", nil)
 	if m := exchangeLakeOffer(t, conn); m.Type != "error" || m.Value != "camera is offline" {
 		t.Errorf("reply %+v", m)
 	}
@@ -130,9 +130,40 @@ func TestShimLakeRefuses(t *testing.T) {
 		{"/internal/wyze/lake/", nil, http.StatusNotFound},
 		{"/internal/wyze/lake/pan4", http.Header{"Origin": {"http://example.com"}}, http.StatusForbidden},
 	} {
-		conn, resp := dialLakeShim(t, &fakeLake{}, tc.path, tc.header)
+		_, conn, resp := dialLakeShim(t, &fakeLake{}, tc.path, tc.header)
 		if conn != nil || resp == nil || resp.StatusCode != tc.status {
 			t.Errorf("%s: response %v, want %d", tc.path, resp, tc.status)
 		}
+	}
+}
+
+func TestShimLakeStopClosesExistingViewer(t *testing.T) {
+	f := &fakeLake{run: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }}
+	srv, conn, _ := dialLakeShim(t, f, "/internal/wyze/lake/pan4", nil)
+	if conn == nil {
+		t.Fatal("signaling did not open")
+	}
+	if m := exchangeLakeOffer(t, conn); m.Type != "webrtc/answer" {
+		t.Fatalf("reply %+v", m)
+	}
+	srv.camMgr.StopStream(context.Background(), "pan4")
+	waitFor(t, f.closed, "camera session still running after Stop")
+	if _, _, err := conn.ReadMessage(); err == nil {
+		t.Error("signaling socket still open after Stop")
+	}
+}
+
+func TestShimLakeStopClosesConnectionWaitingForOffer(t *testing.T) {
+	f := &fakeLake{}
+	srv, conn, _ := dialLakeShim(t, f, "/internal/wyze/lake/pan4", nil)
+	if conn == nil {
+		t.Fatal("signaling did not open")
+	}
+	srv.camMgr.StopStream(context.Background(), "pan4")
+	_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+	if _, _, err := conn.ReadMessage(); err == nil {
+		t.Error("signaling socket still open after Stop")
+	} else if timeout, ok := err.(interface{ Timeout() bool }); ok && timeout.Timeout() {
+		t.Error("signaling socket waited for an offer after Stop")
 	}
 }

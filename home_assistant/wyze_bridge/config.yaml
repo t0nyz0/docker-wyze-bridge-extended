@@ -4,8 +4,8 @@ description: >-
   Stream your Wyze cameras locally. Login, camera list and WebRTC
   setup use the Wyze cloud.
 slug: wyze_bridge
-url: https://github.com/IDisposable/docker-wyze-bridge
-image: ghcr.io/idisposable/docker-wyze-bridge-homeassistant
+url: https://github.com/t0nyz0/docker-wyze-bridge-extended
+image: ghcr.io/t0nyz0/docker-wyze-bridge-extended-homeassistant
 version: 5.7.0
 stage: stable
 arch:

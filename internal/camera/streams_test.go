@@ -4,6 +4,8 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -201,5 +203,262 @@ func TestStopStream_StaysStoppedUntilStart(t *testing.T) {
 	}
 	if got := cam.GetState(); got != StateStreaming {
 		t.Errorf("state = %v after start, want streaming", got)
+	}
+}
+
+func TestLakeMediaRegistrationRetiresOldViewers(t *testing.T) {
+	mgr, _ := newTestManager(t)
+	mgr.cfg.BridgePort = 5080
+	cam := newLakeCam("pan4")
+	mgr.InjectCamera("pan4", cam)
+	rec, client := newStreamRecorder(t)
+	mgr.SetGo2RTCAPI(client)
+	ctx := context.Background()
+
+	version := func() string {
+		t.Helper()
+		rec.mu.Lock()
+		src := rec.put["pan4"]
+		rec.mu.Unlock()
+		u, err := url.Parse(strings.TrimPrefix(src, "webrtc:"))
+		if err != nil || u.Path != "/internal/wyze/lake/pan4" || u.Fragment != "format=lake" {
+			t.Fatalf("registered source %q", src)
+		}
+		v := u.Query().Get("stream-version")
+		if v == "" {
+			t.Fatal("registered source is unversioned")
+		}
+		return v
+	}
+	lease := func(v string) (context.Context, func()) {
+		t.Helper()
+		ctx, release, ok := cam.LakeStreamContext(ctx, v)
+		if !ok {
+			t.Fatal("current stream refused")
+		}
+		t.Cleanup(release)
+		return ctx, release
+	}
+	refuse := func(v string) {
+		t.Helper()
+		if _, release, ok := cam.LakeStreamContext(ctx, v); ok {
+			release()
+			t.Fatal("stopped or superseded stream accepted")
+		}
+	}
+	cancelled := func(ctx context.Context) {
+		t.Helper()
+		select {
+		case <-ctx.Done():
+		case <-time.After(time.Second):
+			t.Fatal("old viewer still active")
+		}
+	}
+
+	mgr.StartStream(ctx, "pan4")
+	first := version()
+	viewer, releaseViewer := lease(first)
+	manual, releaseManual := lease("")
+	mgr.StopStream(ctx, "pan4")
+	cancelled(viewer)
+	cancelled(manual)
+	releaseViewer()
+	releaseManual()
+	refuse(first)
+	refuse("")
+
+	mgr.StartStream(ctx, "pan4")
+	second := version()
+	if second == first {
+		t.Fatal("registration version was reused")
+	}
+	refuse(first)
+	viewer, releaseViewer = lease(second)
+
+	mgr.RestartStream(ctx, "pan4")
+	cancelled(viewer)
+	releaseViewer()
+	refuse(second)
+	if replacement, _ := lease(version()); replacement.Err() != nil {
+		t.Fatal("replacement viewer is already cancelled")
+	}
+}
+
+func TestHealthCheckIgnoresSupersededObservation(t *testing.T) {
+	for _, action := range []string{"new engine client", "same engine client reattached"} {
+		t.Run(action, func(t *testing.T) {
+			mgr, _ := newTestManager(t)
+			cam := newLakeCam("pan4")
+			mgr.InjectCamera("pan4", cam)
+			entered, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+			var releaseOnce sync.Once
+			unblock := func() { releaseOnce.Do(func() { close(release) }) }
+			old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodGet {
+					close(entered)
+					<-release
+					_, _ = w.Write([]byte("{}"))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(old.Close)
+			t.Cleanup(unblock)
+			ctx := context.Background()
+			client := go2rtcmgr.NewAPIClient(old.URL, zerolog.Nop())
+			mgr.SetGo2RTCAPI(client)
+			mgr.StartStream(ctx, "pan4")
+			go func() {
+				defer close(done)
+				mgr.HealthCheck(ctx)
+			}()
+			select {
+			case <-entered:
+			case <-time.After(time.Second):
+				t.Fatal("health poll did not start")
+			}
+
+			switch action {
+			case "new engine client":
+				_, client := newStreamRecorder(t)
+				mgr.SetGo2RTCAPI(client)
+			case "same engine client reattached":
+				mgr.SetGo2RTCAPI(client)
+			}
+			unblock()
+			select {
+			case <-done:
+			case <-time.After(time.Second):
+				t.Fatal("health poll did not return")
+			}
+			if cam.GetState() != StateStreaming || cam.GetErrorCount() != 0 {
+				t.Fatalf("old poll changed status to %v, errors=%d", cam.GetState(), cam.GetErrorCount())
+			}
+		})
+	}
+}
+
+func TestStaleHealthObservationAfterLakeReplacement(t *testing.T) {
+	mgr, _ := newTestManager(t)
+	cam := newLakeCam("pan4")
+	mgr.InjectCamera("pan4", cam)
+	_, client := newStreamRecorder(t)
+	mgr.SetGo2RTCAPI(client)
+	ctx := context.Background()
+	mgr.StartStream(ctx, "pan4")
+	old := mgr.streamRevision(cam).camera
+	mgr.RestartStream(ctx, "pan4")
+
+	mgr.observeCameraHealth(cam, old, nil, time.Now())
+	if cam.GetState() != StateStreaming || cam.GetErrorCount() != 0 {
+		t.Fatalf("old poll changed status to %v, errors=%d", cam.GetState(), cam.GetErrorCount())
+	}
+}
+
+func TestLateAutomaticRestartCannotReplaceNewStream(t *testing.T) {
+	mgr, _ := newTestManager(t)
+	cam := newLakeCam("pan4")
+	mgr.InjectCamera("pan4", cam)
+	rec, client := newStreamRecorder(t)
+	mgr.SetGo2RTCAPI(client)
+	ctx := context.Background()
+	mgr.StartStream(ctx, "pan4")
+	old := mgr.streamRevision(cam)
+
+	mgr.StopStream(ctx, "pan4")
+	mgr.StartStream(ctx, "pan4")
+	rec.mu.Lock()
+	want := rec.put["pan4"]
+	rec.mu.Unlock()
+	if mgr.registerStreamAt(ctx, client, cam, &old) {
+		t.Fatal("stale automatic restart succeeded")
+	}
+	rec.mu.Lock()
+	got := rec.put["pan4"]
+	rec.mu.Unlock()
+	if got != want || cam.GetState() != StateStreaming {
+		t.Fatalf("stale restart replaced %q with %q", want, got)
+	}
+}
+
+func TestLakeHandoffWaitsForRetiredSessionAndRejectsStoppedAdmission(t *testing.T) {
+	cam := newLakeCam("pan4")
+	cam.streams.lakeVersion = "1"
+	oldCtx, releaseOld, ok := cam.LakeStreamContext(t.Context(), "1")
+	if !ok {
+		t.Fatal("initial registration refused")
+	}
+	defer releaseOld()
+
+	mgr, _ := newTestManager(t)
+	replace := func(version string) {
+		cam.streams.mu.Lock()
+		defer cam.streams.mu.Unlock()
+		cam.streams.retireLake()
+		cam.streams.lakeVersion = version
+	}
+	replace("2")
+	select {
+	case <-oldCtx.Done():
+	case <-time.After(time.Second):
+		t.Fatal("retired viewer was not cancelled")
+	}
+	waitCtx, cancel := context.WithTimeout(t.Context(), 30*time.Millisecond)
+	defer cancel()
+	if _, release, ok := cam.LakeStreamContext(waitCtx, "2"); ok {
+		release()
+		t.Fatal("replacement entered before the old session released")
+	}
+
+	waiting := make(chan bool, 1)
+	go func() {
+		_, release, ok := cam.LakeStreamContext(t.Context(), "2")
+		if ok {
+			release()
+		}
+		waiting <- ok
+	}()
+	mgr.stopStreams(t.Context(), nil, cam)
+	select {
+	case ok := <-waiting:
+		if ok {
+			t.Fatal("stopped registration admitted a waiting replacement")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Stop did not cancel the waiting replacement")
+	}
+
+	mgr.startStreams(cam)
+	replace("3")
+	releaseOld()
+	if _, release, ok := cam.LakeStreamContext(t.Context(), "3"); ok {
+		release()
+	} else {
+		t.Fatal("current registration remained blocked after the old session released")
+	}
+}
+
+func TestLakeRetryClaimRunsOnlyAfterFinalRegistrationGuard(t *testing.T) {
+	mgr, _ := newTestManager(t)
+	cam := newLakeCam("pan4")
+	mgr.InjectCamera("pan4", cam)
+	_, client := newStreamRecorder(t)
+	mgr.SetGo2RTCAPI(client)
+	mgr.StartStream(t.Context(), "pan4")
+	stale := mgr.streamRevision(cam)
+	mgr.StopStream(t.Context(), "pan4")
+	mgr.StartStream(t.Context(), "pan4")
+
+	claims := 0
+	claim := func() bool {
+		claims++
+		return true
+	}
+	if attempted, _ := mgr.registerStreamWhen(t.Context(), client, cam, &stale, claim); attempted || claims != 0 {
+		t.Fatal("stale registration charged a retry")
+	}
+	current := mgr.streamRevision(cam)
+	if attempted, registered := mgr.registerStreamWhen(t.Context(), client, cam, &current, claim); !attempted || !registered || claims != 1 {
+		t.Fatal("current registration did not charge precisely one attempt")
 	}
 }

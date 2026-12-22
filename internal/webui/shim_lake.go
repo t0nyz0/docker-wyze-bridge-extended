@@ -78,6 +78,13 @@ func (s *Server) handleShimLakeSignaling(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer conn.Close()
+	lakeCtx, release, ok := cam.LakeStreamContext(s.rootCtx, r.URL.Query().Get("stream-version"))
+	if !ok {
+		return
+	}
+	defer release()
+	stopClose := context.AfterFunc(lakeCtx, func() { _ = conn.Close() })
+	defer stopClose()
 	conn.SetReadLimit(lakeReadLimit)
 	log := s.log.With().Str("cam", name).Logger()
 
@@ -88,8 +95,11 @@ func (s *Server) handleShimLakeSignaling(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	_ = conn.SetReadDeadline(time.Time{})
+	if lakeCtx.Err() != nil {
+		return
+	}
 
-	ctx, cancel := context.WithCancel(s.rootCtx)
+	ctx, cancel := context.WithCancel(lakeCtx)
 	defer cancel()
 	safe.Go(safe.Name{"lake signaling", name}, func() {
 		defer cancel()
@@ -116,6 +126,9 @@ func (s *Server) handleShimLakeSignaling(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	defer session.Close()
+	if ctx.Err() != nil {
+		return
+	}
 	if err := reply("webrtc/answer", answer); err != nil {
 		log.Debug().Err(err).Msg("lake: go2rtc left before the answer")
 		return

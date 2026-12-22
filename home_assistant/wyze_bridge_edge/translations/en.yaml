@@ -116,6 +116,12 @@ configuration:
           stays open after its last viewer leaves, for example 15s or 1m. A
           viewer that comes back in that time gets the picture at once. 0
           ends the session at once. Default 15s.
+      lake_resolution_check:
+        name: Lake Resolution Check
+        description: >-
+          Decode one frame every three minutes while a Lake stream is already
+          being watched and reconnect after persistent low resolution. Enabled
+          by default.
       tutk_fallback_threshold:
         name: TUTK to WebRTC Fallback
         description: >-

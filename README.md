@@ -1,8 +1,8 @@
 # Docker Wyze Bridge
 
 [![GitHub release (latest by date)](https://img.shields.io/github/v/release/idisposable/docker-wyze-bridge?logo=github)](https://github.com/idisposable/docker-wyze-bridge/releases/latest)
-[![GHCR Package](https://img.shields.io/badge/ghcr-package-blue?logo=github)](https://ghcr.io/idisposable/docker-wyze-bridge)
-[![Docker](https://github.com/IDisposable/docker-wyze-bridge/actions/workflows/docker-image.yml/badge.svg)](https://github.com/IDisposable/docker-wyze-bridge/actions/workflows/docker-image.yml)
+[![GHCR Package](https://img.shields.io/badge/ghcr-package-blue?logo=github)](https://ghcr.io/t0nyz0/docker-wyze-bridge-extended)
+[![Docker](https://github.com/t0nyz0/docker-wyze-bridge-extended/actions/workflows/docker-image.yml/badge.svg)](https://github.com/t0nyz0/docker-wyze-bridge-extended/actions/workflows/docker-image.yml)
 [![Home Assistant Add-on](https://img.shields.io/badge/home_assistant-add--on-blue.svg?logo=homeassistant&logoColor=white)](./docs/user_guide/install_ha.md)
 
 Local WebRTC / RTSP / HLS bridge for Wyze cameras. No modifications, no
@@ -112,7 +112,7 @@ configure the path, the bridge routes based on the model.
 | Wyze Cam Pan V2 | `HL_PAN2` | TUTK | Should work |
 | Wyze Cam Pan V3 | `HL_PAN3` | TUTK | Mostly working |
 | Wyze Cam Pan Pro (2K) | `HL_PANP` | TUTK | Should work |
-| Wyze Cam Pan v4 | `HL_PAN4` | Lake (Agora) | Not tested yet, 4K HEVC (see [Lake cameras](#lake-cameras-hl_pan4-hl_bcp-me_wco3)) |
+| Wyze Cam Pan v4 | `HL_PAN4` | Lake (Agora) | Verified on one physical Pan v4 in Extended, 4K HEVC (see [Lake cameras](#lake-cameras-hl_pan4-hl_bcp-me_wco3)) |
 | Wyze Bulb Cam Pan | `HL_BCP` | Lake (Agora) | Not tested yet, 2K HEVC |
 | Wyze Solar Cam Pan | `ME_WCO3` | Lake (Agora) | Not tested yet ([#141](https://github.com/IDisposable/docker-wyze-bridge/issues/141)) |
 | Wyze Cam Pan Duo | `GW_DUO` | WebRTC | Confirmed on FW 1.0.0.154 |
@@ -189,6 +189,19 @@ only 640x360 until a viewer asks for a higher profile. At quality
 sets the profile for any quality; `none` asks for nothing.
 
 ### Lake cameras (`HL_PAN4`, `HL_BCP`, `ME_WCO3`)
+
+**Extended hardware verification (December 22, 2026).** On one physical
+Pan v4, `5.7.0-extended.3` delivered native 3840 × 2160 HEVC. Stop ended an
+active viewer's playback, Start restored 4K, and Reconnect established a
+fresh producer. A late viewer's first decoded frame was 3840 × 2160. The
+native RTSP alias and downstream 4K H.264 relay also passed. A sustained
+sample decoded 168 4K frames, with decoder warnings confined to startup.
+
+The go2rtc tests exercise buffered RTP during source silence and late
+viewer admission at frame boundaries. The Bridge tests simulate sustained
+low resolution, confirm the retry limit survives a reconnect, and check
+that stale recovery work cannot override Stop.
+
 
 The video comes through Wyze's Agora service on the internet, not over
 the LAN. The bridge holds a session with the camera while the stream
@@ -404,7 +417,7 @@ docker run --restart unless-stopped \
   -e WYZE_API_ID=your-api-id \
   -e WYZE_API_KEY=your-api-key \
   -v "$PWD/config:/config" \
-  idisposablegithub365/wyze-bridge:latest
+  ghcr.io/t0nyz0/docker-wyze-bridge-extended:5.7.0-extended.3
 ```
 
 Then open `http://localhost:5080` for the WebUI. Keep the `/config`
@@ -440,16 +453,16 @@ restarts it.
 
 ## Docker image tags
 
-Published to both Docker Hub (`idisposablegithub365/wyze-bridge`) and
-GHCR (`ghcr.io/idisposable/docker-wyze-bridge`). Both registries carry
-the same image under the same tags.
+Extended's release image is named `ghcr.io/t0nyz0/docker-wyze-bridge-extended`.
+For a local checkout, `docker compose up -d --build` builds the
+same pinned go2rtc revision and applies `docker/patches/go2rtc-extended.patch`.
 
 | Tag | What it is | When to use |
 | --- | ---------- | ----------- |
 | `latest` | Newest released stable version. Auto-advanced by CI when a new `v*.*.*` tag is pushed. | Default for most users. |
 | `4`, `4.5`, `4.5.0` | Semver-narrowed pins for the same release. `4.5` follows the newest 4.5.x patch, `4` follows the newest 4.x.y. | Pin the compatibility window you want. |
 | `main` | HEAD of the `main` branch. **May advance between tagged releases** because CI commits `[skip ci]` version-bumps to the edge add-on config on `main`. The bridge code itself matches `latest`; the extra commits are add-on metadata. | Only if you need something merged to `main` between tags. |
-| `edge` | HEAD of the `dev` branch. Bleeding-edge, may be unstable, refreshed by every dev push. Built with the [IDisposable/go2rtc](https://github.com/IDisposable/go2rtc/tree/edge) fork's `edge` head; release tags ship a pinned commit of that branch. Also published as `X.Y.Z-edgeYYYYMMDDHHMM` per build. | Testing unreleased fixes; HA add-on's "Wyze Bridge (Edge)" pins to this. |
+| `edge` | HEAD of the `dev` branch. Bleeding-edge, may be unstable, refreshed by every dev push. Uses the same pinned and patched go2rtc source as the release build. Also published as `X.Y.Z-edgeYYYYMMDDHHMM` per build. | Testing unreleased fixes; HA add-on's "Wyze Bridge (Edge)" pins to this. |
 | `sha-<40-char>` | Immutable per-commit pin. | Rollbacks, reproducible deployments. |
 
 ## Docker Compose
@@ -459,7 +472,7 @@ the same image under the same tags.
 ```yaml
 services:
   wyze-bridge:
-    image: idisposablegithub365/wyze-bridge:latest
+    image: ghcr.io/t0nyz0/docker-wyze-bridge-extended:5.7.0-extended.3
     restart: unless-stopped
     # network_mode: host      # Uncomment for TUTK / doorbell users
                               #  hit by Docker bridge NAT dropping the
@@ -499,8 +512,8 @@ answering. A tool such as autoheal can then restart the container.
 build the image locally from the current `docker/Dockerfile`:
 
 ```bash
-git clone https://github.com/IDisposable/docker-wyze-bridge.git
-cd docker-wyze-bridge
+git clone https://github.com/t0nyz0/docker-wyze-bridge-extended.git
+cd docker-wyze-bridge-extended
 # Fill in credentials in docker-compose.yml (or a .env file)
 docker compose up -d --build
 ```
@@ -694,6 +707,7 @@ Everything is controlled by environment variables. See
 | `BRIDGE_IP` | for WebRTC | Host IP that browsers reach the bridge at; injected as a WebRTC ICE candidate |
 | `STREAM_LINGER` | no | Time that the session of a TUTK or WebRTC camera stays open after the last viewer leaves (default `30s`), so a move from the dashboard to the camera's page does not connect again. `0` ends it at once |
 | `LAKE_LINGER` | no | Time that a Lake camera's session stays open after the last viewer leaves (default `15s`). A new viewer in that time gets the picture at once. `0` ends it at once |
+| `LAKE_RESOLUTION_CHECK` | no | Check decoded resolution of watched Lake streams every three minutes and retry persistent low resolution (default `true`) |
 | `GWELL_LINGER` | no | The same for an OG or a Window Cam (default `45s`) |
 | `WEBRTC_PROFILE` | no | Profile go2rtc asks a WebRTC camera for, for example `2k`; `none` asks for nothing. Not set: the Bulb Cam asks for `2k` at quality `hd` (see [Bulb Cam](#bulb-cam-hl_bc)). Per camera: `WEBRTC_PROFILE_<CAM>` |
 | `MQTT_HOST` | for MQTT | MQTT broker hostname (enables MQTT) |

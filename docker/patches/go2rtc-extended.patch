@@ -1,0 +1,596 @@
+diff --git a/pkg/core/track.go b/pkg/core/track.go
+index df74397..40d2b36 100644
+--- a/pkg/core/track.go
++++ b/pkg/core/track.go
+@@ -3,6 +3,7 @@ package core
+ import (
+ 	"encoding/json"
+ 	"errors"
++	"slices"
+ 	"time"
+ 
+ 	"github.com/pion/rtp"
+@@ -21,20 +22,59 @@ type Receiver struct {
+ 	Bytes   int `json:"bytes,omitempty"`
+ 	Packets int `json:"packets,omitempty"`
+ 
+-	lastPacket time.Time
++	lastPacket   time.Time
++	frameAligned bool
+ }
+ 
+ func NewReceiver(media *Media, codec *Codec) *Receiver {
++	return newReceiver(media, codec, nil)
++}
++
++// NewFrameReceiver lets a newly attached viewer start at a video frame
++// boundary. The caller identifies packets that can start a frame.
++func NewFrameReceiver(media *Media, codec *Codec, startsFrame func(*Packet) bool) *Receiver {
++	return newReceiver(media, codec, startsFrame)
++}
++
++func newReceiver(media *Media, codec *Codec, startsFrame func(*Packet) bool) *Receiver {
++	var viewers, attached []*Node
++	var timestamp uint32
++	var nextSequence uint16
++	var inFrame, haveSequence, missing bool
+ 	r := &Receiver{
+-		Node:  Node{id: NewID(), Codec: codec},
+-		Media: media,
++		Node:         Node{id: NewID(), Codec: codec},
++		Media:        media,
++		frameAligned: startsFrame != nil,
+ 	}
+ 	r.Input = func(packet *Packet) {
+ 		r.mu.Lock()
++		if r.frameAligned {
++			missing = missing || (haveSequence && packet.SequenceNumber != nextSequence)
++			haveSequence, nextSequence = true, packet.SequenceNumber+1
++			if len(packet.Payload) == 0 {
++				// Padding consumes a sequence number without starting a frame.
++				r.mu.Unlock()
++				return
++			}
++		}
+ 		r.Bytes += len(packet.Payload)
+ 		r.Packets++
+ 		r.lastPacket = time.Now()
+ 		childs := r.childs
++		if r.frameAligned {
++			if (!inFrame || timestamp != packet.Timestamp) && !missing && startsFrame(packet) {
++				viewers = childs
++			} else if !slices.Equal(attached, childs) {
++				// An already admitted viewer may have moved to a new
++				// receiver. Keep waiting viewers out until a valid boundary.
++				viewers = slices.DeleteFunc(slices.Clone(viewers), func(viewer *Node) bool {
++					return !slices.Contains(childs, viewer)
++				})
++			}
++			attached = childs
++			timestamp, inFrame, missing = packet.Timestamp, !packet.Marker, false
++			childs = viewers
++		}
+ 		r.mu.Unlock()
+ 
+ 		for _, child := range childs {
+@@ -56,6 +96,14 @@ func (r *Receiver) WriteRTP(packet *rtp.Packet) {
+ 	r.Input(packet)
+ }
+ 
++// WriteRTPWithPadding lets a frame-aligned receiver account for padding
++// sequence numbers without passing padding on to its viewers.
++func (r *Receiver) WriteRTPWithPadding(packet *rtp.Packet) {
++	if r.frameAligned || len(packet.Payload) != 0 {
++		r.Input(packet)
++	}
++}
++
+ // Deprecated: should be removed
+ func (r *Receiver) Senders() []*Sender {
+ 	if len(r.children()) > 0 {
+diff --git a/pkg/core/track_test.go b/pkg/core/track_test.go
+index 0a10a9a..8b030fc 100644
+--- a/pkg/core/track_test.go
++++ b/pkg/core/track_test.go
+@@ -175,3 +175,30 @@ func TestSenderConcurrentState(t *testing.T) {
+ 		t.Fatal("sender is not closed")
+ 	}
+ }
++
++func TestFrameReceiverDoesNotSendToMovedViewer(t *testing.T) {
++	codec := &Codec{Name: CodecH265}
++	startsFrame := func(*Packet) bool { return true }
++	old := NewFrameReceiver(nil, codec, startsFrame)
++	replacement := NewFrameReceiver(nil, codec, startsFrame)
++	viewer := NewSender(nil, codec).WithParent(old)
++	defer viewer.Close()
++	send := func(receiver *Receiver, seq uint16, timestamp uint32, marker bool) {
++		packet := &Packet{Payload: []byte{1}}
++		packet.SequenceNumber, packet.Timestamp, packet.Marker = seq, timestamp, marker
++		receiver.WriteRTP(packet)
++	}
++
++	send(old, 10, 1000, false)
++	old.Replace(replacement)
++	send(old, 11, 1000, true)
++	send(replacement, 100, 2000, true)
++
++	var got []uint16
++	for len(viewer.buf) != 0 {
++		got = append(got, (<-viewer.buf).SequenceNumber)
++	}
++	if want := []uint16{10, 100}; !slices.Equal(got, want) {
++		t.Fatalf("viewer received %v, want %v", got, want)
++	}
++}
+diff --git a/pkg/webrtc/conn.go b/pkg/webrtc/conn.go
+index 043e9c5..f8e4285 100644
+--- a/pkg/webrtc/conn.go
++++ b/pkg/webrtc/conn.go
+@@ -2,12 +2,15 @@ package webrtc
+ 
+ import (
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
++	"net"
+ 	"strings"
+ 	"sync"
+ 	"time"
+ 
+ 	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/pion/interceptor"
+ 	"github.com/pion/rtcp"
+ 	"github.com/pion/rtp"
+ 	"github.com/pion/webrtc/v4"
+@@ -117,42 +120,7 @@ func NewConn(pc *webrtc.PeerConnection) *Conn {
+ 			})
+ 		}
+ 
+-		var reorder *reorderBuffer
+-		if c.Reorder && remote.Kind() == webrtc.RTPCodecTypeVideo {
+-			reorder = &reorderBuffer{}
+-		}
+-
+-		for {
+-			b := make([]byte, ReceiveMTU)
+-			n, _, err := remote.Read(b)
+-			if err != nil {
+-				return
+-			}
+-
+-			c.Recv += n
+-
+-			packet := &rtp.Packet{}
+-			if err := packet.Unmarshal(b[:n]); err != nil {
+-				return
+-			}
+-
+-			// Before the check for an empty payload: padding packets use
+-			// sequence numbers too.
+-			if reorder != nil {
+-				for _, packet = range reorder.push(packet, time.Now()) {
+-					if len(packet.Payload) != 0 {
+-						track.WriteRTP(packet)
+-					}
+-				}
+-				continue
+-			}
+-
+-			if len(packet.Payload) == 0 {
+-				continue
+-			}
+-
+-			track.WriteRTP(packet)
+-		}
++		c.readTrack(remote, track, c.Reorder && remote.Kind() == webrtc.RTPCodecTypeVideo)
+ 	})
+ 
+ 	// OK connection:
+@@ -258,3 +226,60 @@ func sanitizeIP6(host string) string {
+ 	}
+ 	return host
+ }
++
++type remoteTrackReader interface {
++	Read([]byte) (int, interceptor.Attributes, error)
++	SetReadDeadline(time.Time) error
++}
++
++func (c *Conn) readTrack(remote remoteTrackReader, track *core.Receiver, reorderVideo bool) {
++	var reorder reorderBuffer
++	var deadline time.Time
++	write := func(packets []*rtp.Packet) {
++		for _, packet := range packets {
++			track.WriteRTPWithPadding(packet)
++		}
++	}
++	for {
++		b := make([]byte, ReceiveMTU)
++		n, _, err := remote.Read(b)
++		if err != nil {
++			var timeout net.Error
++			if !deadline.IsZero() && errors.As(err, &timeout) && timeout.Timeout() {
++				write(reorder.flush())
++				_ = remote.SetReadDeadline(time.Time{})
++				deadline = time.Time{}
++				continue
++			}
++			// A closed track is retired. Discard its queued video.
++			return
++		}
++
++		c.Recv += n
++		packet := &rtp.Packet{}
++		if err := packet.Unmarshal(b[:n]); err != nil {
++			return
++		}
++
++		if !reorderVideo {
++			if len(packet.Payload) != 0 {
++				track.WriteRTP(packet)
++			}
++			continue
++		}
++
++		// Padding also consumes a sequence number. Drop it after reordering.
++		write(reorder.push(packet, time.Now()))
++		if next := reorder.deadline(); !next.Equal(deadline) {
++			if err := remote.SetReadDeadline(next); err != nil {
++				// A reader without deadline support cannot hold a quiet gap.
++				write(reorder.flush())
++				if !deadline.IsZero() {
++					_ = remote.SetReadDeadline(time.Time{})
++				}
++				next = time.Time{}
++			}
++			deadline = next
++		}
++	}
++}
+diff --git a/pkg/webrtc/lake_video_test.go b/pkg/webrtc/lake_video_test.go
+new file mode 100644
+index 0000000..d5b9ada
+--- /dev/null
++++ b/pkg/webrtc/lake_video_test.go
+@@ -0,0 +1,158 @@
++package webrtc
++
++import (
++	"bytes"
++	"net"
++	"slices"
++	"testing"
++	"testing/synctest"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/core"
++	"github.com/pion/interceptor"
++	"github.com/pion/rtp"
++)
++
++type pipeTrackReader struct{ net.Conn }
++
++func (r pipeTrackReader) Read(p []byte) (int, interceptor.Attributes, error) {
++	n, err := r.Conn.Read(p)
++	return n, nil, err
++}
++
++func TestLakeQuietReorderPlayback(t *testing.T) {
++	synctest.Test(t, func(t *testing.T) {
++		remote, camera := net.Pipe()
++		defer remote.Close()
++		defer camera.Close()
++
++		conn := &Conn{Mode: core.ModeActiveProducer, Reorder: true}
++		media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly}
++		codec := &core.Codec{Name: core.CodecH265}
++		track, err := conn.GetTrack(media, codec)
++		if err != nil {
++			t.Fatal(err)
++		}
++		out := make(chan *rtp.Packet, 8)
++		sender := core.NewSender(media, codec).WithParent(track)
++		defer sender.Close()
++		sender.Output = func(packet *rtp.Packet) { out <- packet }
++		sender.Start()
++		done := make(chan struct{})
++		go func() {
++			defer close(done)
++			conn.readTrack(pipeTrackReader{remote}, track, true)
++		}()
++
++		payload := []byte{0x02, 0x01, 0xa0}
++		send := func(seq uint16) {
++			t.Helper()
++			packet := &rtp.Packet{
++				Header:  rtp.Header{Version: 2, SequenceNumber: seq, Timestamp: uint32(seq) * 3000, Marker: true},
++				Payload: payload,
++			}
++			b, err := packet.Marshal()
++			if err != nil {
++				t.Fatal(err)
++			}
++			if _, err := camera.Write(b); err != nil {
++				t.Fatal(err)
++			}
++		}
++		assertOutput := func(seqs ...uint16) {
++			t.Helper()
++			synctest.Wait()
++			if len(out) != len(seqs) {
++				t.Fatalf("have %d playback packets, want %d (%v)", len(out), len(seqs), seqs)
++			}
++			for _, seq := range seqs {
++				packet := <-out
++				if packet.SequenceNumber != seq || packet.Timestamp != uint32(seq)*3000 ||
++					!packet.Marker || !bytes.Equal(packet.Payload, payload) {
++					t.Fatalf("unexpected playback packet %v, want sequence %d with original media", packet, seq)
++				}
++			}
++		}
++
++		send(10)
++		assertOutput(10)
++		send(12)
++		send(13)
++		send(15)
++		assertOutput()
++		time.Sleep(reorderMaxWait - time.Nanosecond)
++		assertOutput()
++		time.Sleep(time.Nanosecond)
++		assertOutput(12, 13, 15) // No new camera packet woke the reader.
++		send(14)                 // A late repair cannot rewind the stream.
++		send(16)
++		assertOutput(16)
++
++		send(18)
++		assertOutput()
++		_ = camera.Close()
++		<-done
++		assertOutput() // EOF retires this track and discards the queued packet.
++	})
++}
++
++func TestLakeViewerJoinsAtVideoFrameBoundary(t *testing.T) {
++	for _, tc := range []struct {
++		codec      string
++		start, end []byte
++		single     []byte
++	}{
++		{core.CodecH264, []byte{0x7c, 0x85, 1}, []byte{0x7c, 0x45, 2}, []byte{0x61, 3}},
++		{core.CodecH265, []byte{98, 1, 0x93, 1}, []byte{98, 1, 0x53, 2}, []byte{2, 1, 3}},
++	} {
++		t.Run(tc.codec, func(t *testing.T) {
++			synctest.Test(t, func(t *testing.T) {
++				conn := &Conn{Mode: core.ModeActiveProducer, Reorder: true}
++				codec := &core.Codec{Name: tc.codec}
++				media := &core.Media{Kind: core.KindVideo, Direction: core.DirectionRecvonly}
++				track, err := conn.GetTrack(media, codec)
++				if err != nil {
++					t.Fatal(err)
++				}
++				join := func() (*core.Sender, *[]uint16) {
++					var seen []uint16
++					sender := core.NewSender(media, codec).WithParent(track)
++					sender.Output = func(p *rtp.Packet) { seen = append(seen, p.SequenceNumber) }
++					sender.Start()
++					return sender, &seen
++				}
++				push := func(seq uint16, timestamp uint32, marker bool, payload []byte) {
++					track.WriteRTPWithPadding(&rtp.Packet{
++						Header:  rtp.Header{SequenceNumber: seq, Timestamp: timestamp, Marker: marker},
++						Payload: payload,
++					})
++				}
++
++				initial, first := join()
++				defer initial.Close()
++				push(10, 1000, false, tc.start)
++				later, second := join()
++				defer later.Close()
++				push(11, 1000, true, tc.end)
++				push(13, 2000, true, tc.end) // First fragment of this frame was lost.
++				push(14, 3000, false, tc.start)
++				last, third := join()
++				defer last.Close()
++				push(15, 4000, true, tc.single) // Timestamp advances without a marker.
++				pending, fourth := join()
++				defer pending.Close()
++				push(17, 5000, true, tc.single) // A missing prefix could precede this NAL unit.
++				push(18, 6000, false, nil)      // Padding consumes a sequence number.
++				push(19, 6000, true, tc.single)
++				synctest.Wait()
++
++				if !slices.Equal(*first, []uint16{10, 11, 13, 14, 15, 17, 19}) ||
++					!slices.Equal(*second, []uint16{14, 15, 17, 19}) ||
++					!slices.Equal(*third, []uint16{15, 17, 19}) ||
++					!slices.Equal(*fourth, []uint16{19}) {
++					t.Fatalf("playback received initial %v, later %v, third %v, last %v", *first, *second, *third, *fourth)
++				}
++			})
++		})
++	}
++}
+diff --git a/pkg/webrtc/producer.go b/pkg/webrtc/producer.go
+index 8bbdb14..db9812b 100644
+--- a/pkg/webrtc/producer.go
++++ b/pkg/webrtc/producer.go
+@@ -89,11 +89,52 @@ func (c *Conn) GetTrack(media *core.Media, codec *core.Codec) (*core.Receiver, e
+ 		panic(core.Caller())
+ 	}
+ 
+-	track := core.NewReceiver(media, codec)
++	var startsFrame func(*core.Packet) bool
++	if c.Reorder && codec.IsVideo() {
++		startsFrame = lakeFrameStart(codec.Name)
++	}
++	var track *core.Receiver
++	if startsFrame != nil {
++		track = core.NewFrameReceiver(media, codec, startsFrame)
++	} else {
++		track = core.NewReceiver(media, codec)
++	}
+ 	c.Receivers = append(c.Receivers, track)
+ 	return track, nil
+ }
+ 
++// A new RTP timestamp can still begin with a continuation if the first
++// fragment was lost. The fragment start bit distinguishes that case.
++func lakeFrameStart(codec string) func(*core.Packet) bool {
++	switch codec {
++	case core.CodecH264:
++		return func(p *core.Packet) bool {
++			if len(p.Payload) == 0 {
++				return false
++			}
++			switch p.Payload[0] & 0x1f {
++			case 28: // FU-A, RFC 6184
++				return len(p.Payload) >= 3 && p.Payload[1]&0x80 != 0
++			case 29: // FU-B carries a two-byte decoding order number
++				return len(p.Payload) >= 5 && p.Payload[1]&0x80 != 0
++			default:
++				return true
++			}
++		}
++	case core.CodecH265:
++		return func(p *core.Packet) bool {
++			if len(p.Payload) < 3 {
++				return false
++			}
++			const fragmentationUnit = 49 // RFC 7798
++			return (p.Payload[0]>>1)&0x3f != fragmentationUnit ||
++				(len(p.Payload) >= 4 && p.Payload[2]&0x80 != 0)
++		}
++	default:
++		return nil
++	}
++}
++
+ func (c *Conn) Start() error {
+ 	c.closed.Wait()
+ 	return nil
+diff --git a/pkg/webrtc/reorder.go b/pkg/webrtc/reorder.go
+index b5cc0c4..fbefed7 100644
+--- a/pkg/webrtc/reorder.go
++++ b/pkg/webrtc/reorder.go
+@@ -23,7 +23,7 @@ type reorderBuffer struct {
+ 	started bool
+ 	next    uint16
+ 	held    map[uint16]*rtp.Packet
+-	since   time.Time // when the wait for next started
++	since   time.Time // when the current batch first held a packet
+ }
+ 
+ // push takes a packet and returns the packets that are ready, in order.
+@@ -37,12 +37,16 @@ func (r *reorderBuffer) push(packet *rtp.Packet, now time.Time) (ready []*rtp.Pa
+ 	}
+ 
+ 	gap := int(int16(seq - r.next))
++	expired := len(r.held) != 0 && now.Sub(r.since) >= reorderMaxWait
+ 	if gap > reorderMaxJump || gap < -reorderMaxJump {
+-		for len(r.held) > 0 {
+-			ready = r.skip(ready)
+-		}
++		ready = r.flush()
+ 		r.next = seq
+ 		gap = 0
++	} else if gap != 0 && expired {
++		// Release the expired batch before adding a fresh packet so even
++		// packets behind several missing sequence numbers have a time limit.
++		ready = r.flush()
++		gap = int(int16(seq - r.next))
+ 	}
+ 
+ 	switch {
+@@ -51,7 +55,10 @@ func (r *reorderBuffer) push(packet *rtp.Packet, now time.Time) (ready []*rtp.Pa
+ 	case gap == 0:
+ 		r.next++
+ 		ready = r.drain(append(ready, packet))
+-		r.since = now
++		if expired {
++			// Use the arriving repair before releasing any remaining gaps.
++			ready = append(ready, r.flush()...)
++		}
+ 		return ready
+ 	}
+ 
+@@ -60,9 +67,24 @@ func (r *reorderBuffer) push(packet *rtp.Packet, now time.Time) (ready []*rtp.Pa
+ 	}
+ 	r.held[seq] = packet
+ 
+-	if len(r.held) >= reorderMaxPackets || now.Sub(r.since) >= reorderMaxWait {
++	if len(r.held) >= reorderMaxPackets {
++		return append(ready, r.flush()...)
++	}
++	return ready
++}
++
++// deadline is the latest time to wait for the current gap even if the
++// source sends no more packets.
++func (r *reorderBuffer) deadline() time.Time {
++	if len(r.held) == 0 {
++		return time.Time{}
++	}
++	return r.since.Add(reorderMaxWait)
++}
++
++func (r *reorderBuffer) flush() (ready []*rtp.Packet) {
++	for len(r.held) > 0 {
+ 		ready = r.skip(ready)
+-		r.since = now
+ 	}
+ 	return ready
+ }
+diff --git a/pkg/webrtc/reorder_test.go b/pkg/webrtc/reorder_test.go
+index b753930..ded7f33 100644
+--- a/pkg/webrtc/reorder_test.go
++++ b/pkg/webrtc/reorder_test.go
+@@ -64,3 +64,47 @@ func TestReorderBufferGivesUpWhenFull(t *testing.T) {
+ 		t.Fatalf("got %d packets, %d held", len(got), len(r.held))
+ 	}
+ }
++
++func TestReorderBufferPartialRepairKeepsDeadline(t *testing.T) {
++	r := &reorderBuffer{}
++	start := time.Unix(0, 0)
++	if got := pushAll(r, start, 10, 12, 14, 16); !slices.Equal(got, []uint16{10}) {
++		t.Fatalf("initial packets: %v, want [10]", got)
++	}
++	deadline := start.Add(reorderMaxWait)
++	if got := pushAll(r, deadline.Add(-time.Millisecond), 11); !slices.Equal(got, []uint16{11, 12}) {
++		t.Fatalf("partial repair: %v, want [11 12]", got)
++	}
++	if got := r.deadline(); !got.Equal(deadline) {
++		t.Fatalf("deadline moved from %v to %v", deadline, got)
++	}
++	if got := pushAll(r, deadline, 18); !slices.Equal(got, []uint16{14, 16}) {
++		t.Fatalf("expired batch: %v, want [14 16] with 18 held", got)
++	}
++	if got := pushAll(r, deadline, 17); !slices.Equal(got, []uint16{17, 18}) {
++		t.Fatalf("fresh batch: %v, want [17 18]", got)
++	}
++}
++
++func TestReorderBufferExpiresWithReadyRead(t *testing.T) {
++	for _, tc := range []struct {
++		name string
++		seq  uint16
++		want []uint16
++	}{
++		{"repair", 11, []uint16{11, 12, 14, 16}},
++		{"duplicate", 10, []uint16{12, 14, 16}},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			r := &reorderBuffer{}
++			start := time.Unix(0, 0)
++			pushAll(r, start, 10, 12, 14, 16)
++			if got := pushAll(r, start.Add(reorderMaxWait), tc.seq); !slices.Equal(got, tc.want) {
++				t.Fatalf("expired batch: %v, want %v", got, tc.want)
++			}
++			if !r.deadline().IsZero() {
++				t.Fatal("expired batch left a read deadline")
++			}
++		})
++	}
++}

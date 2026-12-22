@@ -53,6 +53,7 @@ export_opt 'camera.siren_enabled'           SIREN_ENABLED
 export_opt 'camera.webrtc_profile'          WEBRTC_PROFILE
 export_opt 'camera.stream_linger'           STREAM_LINGER
 export_opt 'camera.lake_linger'             LAKE_LINGER
+export_opt 'camera.lake_resolution_check'   LAKE_RESOLUTION_CHECK
 # LAN IP check for TUTK cameras (ARP by MAC). See README "Cameras whose
 # IP changed".
 export_opt 'camera.lan_ip_resolve'          LAN_IP_RESOLVE

@@ -70,7 +70,9 @@ type StreamInfo struct {
 // through the receivers, so Receivers[].Bytes is where TUTK video
 // shows up (bytes_recv stays 0 for it).
 type ProducerInfo struct {
-	URL string `json:"url,omitempty"`
+	ID         uint32 `json:"id,omitempty"`
+	FormatName string `json:"format_name,omitempty"`
+	URL        string `json:"url,omitempty"`
 	// Source is where a connected wyze:// producer pulls from; go2rtc
 	// reports "url" for a producer it hasn't dialed and for the sources
 	// it dials itself (webrtc, ffmpeg, rtsp), and an exec: producer
@@ -178,6 +180,19 @@ func (s *StreamInfo) HasVideoReceiver() bool {
 		}
 	}
 	return false
+}
+
+// WatchedLakeProducerID identifies a currently watched native Lake video
+// producer. Zero means the stream is idle, unavailable, or ambiguous.
+func (s *StreamInfo) WatchedLakeProducerID() uint32 {
+	if s == nil || len(s.Consumers) == 0 || len(s.Producers) != 1 {
+		return 0
+	}
+	producer := s.Producers[0]
+	if producer.FormatName != "webrtc/lake" || !s.HasVideoReceiver() {
+		return 0
+	}
+	return producer.ID
 }
 
 // ConsumerInfo describes a stream consumer.

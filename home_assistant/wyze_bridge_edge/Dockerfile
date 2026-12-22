@@ -1,5 +1,5 @@
 ARG BUILD_FROM=ghcr.io/home-assistant/base:3.21
-ARG WYZE_BRIDGE_IMAGE=ghcr.io/idisposable/docker-wyze-bridge:edge
+ARG WYZE_BRIDGE_IMAGE=ghcr.io/t0nyz0/docker-wyze-bridge-extended:edge
 
 # Pull pre-built wyze-bridge, go2rtc, and gwell-proxy from the CI image
 # (multi-arch manifest). The add-on has no GWELL_BINARY option, so the

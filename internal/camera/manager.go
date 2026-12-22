@@ -29,12 +29,16 @@ type StateChangeFunc func(cam *Camera, oldState, newState State)
 // that needs go2rtc before it's attached is a no-op that logs a warning
 // rather than panicking on a nil pointer.
 type Manager struct {
-	log     zerolog.Logger
-	cfg     *config.Config
-	api     *wyzeapi.Client
-	go2rtc  atomic.Pointer[go2rtcmgr.APIClient]
-	filter  *Filter
-	cameras map[string]*Camera // keyed by normalized name
+	log    zerolog.Logger
+	cfg    *config.Config
+	api    *wyzeapi.Client
+	go2rtc atomic.Pointer[go2rtcmgr.APIClient]
+	// Serialize applying a health response with a go2rtc replacement.
+	engineMu       sync.RWMutex
+	engineRevision atomic.Uint64
+	lakeSequence   atomic.Uint64
+	filter         *Filter
+	cameras        map[string]*Camera // keyed by normalized name
 	// copies maps a go2rtc stream that only re-serves a camera's
 	// stream (a dashboard panel's ffmpeg leg, say) to that camera, so
 	// go2rtc's errors about the copy reach the camera. Rebuilt from
@@ -127,7 +131,10 @@ func NewManager(
 // with ongoing Manager operations — callers that need go2rtc use
 // m.go2rtcClient() and gracefully handle a nil return.
 func (m *Manager) SetGo2RTCAPI(api *go2rtcmgr.APIClient) {
+	m.engineMu.Lock()
+	defer m.engineMu.Unlock()
 	m.go2rtc.Store(api)
+	m.engineRevision.Add(1)
 }
 
 // go2rtcClient returns the currently-attached go2rtc API client, or nil
@@ -377,7 +384,10 @@ func (m *Manager) connectCamera(ctx context.Context, cam *Camera) {
 // wait for the health poll to notice and its reconnect backoff to run
 // out. Addresses haven't changed, so the LAN resolver isn't asked.
 func (m *Manager) Reregister(ctx context.Context) {
+	m.engineMu.Lock()
 	go2rtc := m.go2rtcClient()
+	m.engineRevision.Add(1)
+	m.engineMu.Unlock()
 	if go2rtc == nil {
 		return
 	}
@@ -466,13 +476,31 @@ func (m *Manager) webrtcSource(name, profile string) string {
 
 // HealthCheck polls go2rtc for stream status and reconnects dead streams.
 func (m *Manager) HealthCheck(ctx context.Context) {
+	engineRevision := m.engineRevision.Load()
 	go2rtc := m.go2rtcClient()
 	if go2rtc == nil {
 		return
 	}
+	m.mu.RLock()
+	type observation struct {
+		camera   *Camera
+		revision uint64
+	}
+	cams := make([]observation, 0, len(m.cameras))
+	for _, cam := range m.cameras {
+		cams = append(cams, observation{cam, cam.streams.revision.Load()})
+	}
+	m.mu.RUnlock()
+
 	streams, err := go2rtc.ListStreams(ctx)
 	if err != nil {
 		m.log.Warn().Err(err).Msg("health check: failed to list streams")
+		return
+	}
+
+	m.engineMu.RLock()
+	defer m.engineMu.RUnlock()
+	if m.engineRevision.Load() != engineRevision || m.go2rtcClient() != go2rtc {
 		return
 	}
 
@@ -480,47 +508,47 @@ func (m *Manager) HealthCheck(ctx context.Context) {
 	// is attributed, so a failed dial go2rtc reports against a copy
 	// reaches the camera behind it.
 	m.noteCopyStreams(streams)
-
-	m.mu.RLock()
-	cams := make([]*Camera, 0, len(m.cameras))
-	for _, c := range m.cameras {
-		cams = append(cams, c)
-	}
-	m.mu.RUnlock()
-
 	now := time.Now()
-	for _, cam := range cams {
-		if cam.GetState() != StateStreaming {
-			continue
-		}
-
-		info, ok := streams[cam.Name()]
-		if !ok || len(info.Producers) == 0 {
-			// Route through StateError with backoff so reconnectErrored's
-			// 10s ticker picks it up. Marking StateOffline used to leave
-			// the camera stuck until the next Discover refresh — reconnect
-			// only handles StateError, not StateOffline.
-			oldState := cam.GetState()
-			backoff := cam.IncrementError()
-			m.log.Warn().
-				Str("cam", cam.Name()).
-				Dur("backoff", backoff).
-				Msg("stream lost, will retry")
-			if m.onChange != nil && oldState != StateError {
-				m.onChange(cam, oldState, StateError)
-			}
-			m.maybeReportChronic(cam.Name(), cam.GetErrorCount())
-			// A stream that reached Streaming and then went 0-producers
-			// is a TUTK-path failure signal for HL_CAM4-class regressions
-			// where TUTK dial appears to succeed but the P2P session
-			// never delivers frames. The current-protocol lookup is
-			// per-call (streamSourceFor is idempotent).
-			_, protocol := m.streamSourceFor(cam)
-			m.recordTUTKFailure(cam, protocol)
-			continue
-		}
-		m.observeVideo(cam, info, now, true)
+	for _, observation := range cams {
+		m.observeCameraHealth(observation.camera, observation.revision, streams, now)
 	}
+}
+
+func (m *Manager) observeCameraHealth(cam *Camera, revision uint64, streams map[string]*go2rtcmgr.StreamInfo, now time.Time) {
+	cam.streams.mu.Lock()
+	defer cam.streams.mu.Unlock()
+	if cam.streams.removed || cam.streams.stopped.Load() || cam.GetState() != StateStreaming {
+		return
+	}
+	if cam.streams.lakeVersion != "" && cam.streams.revision.Load() != revision {
+		return
+	}
+	info, ok := streams[cam.Name()]
+	if !ok || len(info.Producers) == 0 {
+		// Route through StateError with backoff so reconnectErrored's
+		// 10s ticker picks it up. Marking StateOffline used to leave
+		// the camera stuck until the next Discover refresh — reconnect
+		// only handles StateError, not StateOffline.
+		oldState := cam.GetState()
+		backoff := cam.IncrementError()
+		m.log.Warn().
+			Str("cam", cam.Name()).
+			Dur("backoff", backoff).
+			Msg("stream lost, will retry")
+		if m.onChange != nil && oldState != StateError {
+			m.onChange(cam, oldState, StateError)
+		}
+		m.maybeReportChronic(cam.Name(), cam.GetErrorCount())
+		// A stream that reached Streaming and then went 0-producers
+		// is a TUTK-path failure signal for HL_CAM4-class regressions
+		// where TUTK dial appears to succeed but the P2P session
+		// never delivers frames. The current-protocol lookup is
+		// per-call (streamSourceFor is idempotent).
+		_, protocol := m.streamSourceFor(cam)
+		m.recordTUTKFailure(cam, protocol)
+		return
+	}
+	m.observeVideo(cam, info, now, true)
 }
 
 // RunDiscoveryLoop runs the discovery + connect + health check loop.

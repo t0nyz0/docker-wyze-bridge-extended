@@ -2,8 +2,11 @@ package camera
 
 import (
 	"context"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/IDisposable/docker-wyze-bridge/internal/config"
 	"github.com/IDisposable/docker-wyze-bridge/internal/go2rtcmgr"
@@ -21,7 +24,94 @@ type streamSet struct {
 	removed bool        // the camera left the registry: no more PUTs
 	// stopped is a stop command: no PUTs until a start. Written under mu,
 	// read without it to skip a connect.
-	stopped atomic.Bool
+	stopped  atomic.Bool
+	revision atomic.Uint64 // invalidates observations from a previous registration
+
+	lakeVersion  string
+	lakeCtx      context.Context
+	cancelLake   context.CancelFunc
+	lakeUsers    int
+	lakeDrained  chan struct{}
+	lakeRetiring bool
+}
+
+const lakeHandoffTimeout = 5 * time.Second
+
+func (s *streamSet) retireLake() {
+	s.lakeRetiring = s.lakeUsers > 0
+	s.lakeVersion = ""
+	if s.cancelLake != nil {
+		s.cancelLake()
+		s.lakeCtx, s.cancelLake = nil, nil
+	}
+}
+
+// LakeStreamContext ties a signaling connection to its current registration.
+// A replacement can wait for retiring holders, which release after their
+// physical session closes. No new holder is admitted if that wait expires.
+func (c *Camera) LakeStreamContext(parent context.Context, version string) (context.Context, func(), bool) {
+	s := &c.streams
+	s.mu.Lock()
+	if parent.Err() != nil || s.removed || s.stopped.Load() || (version != "" && version != s.lakeVersion) {
+		s.mu.Unlock()
+		return nil, nil, false
+	}
+	if s.lakeCtx == nil {
+		s.lakeCtx, s.cancelLake = context.WithCancel(context.Background())
+	}
+	registration := s.lakeCtx
+	if s.lakeRetiring {
+		drained := s.lakeDrained
+		s.mu.Unlock()
+		timer := time.NewTimer(lakeHandoffTimeout)
+		defer timer.Stop()
+		select {
+		case <-drained:
+		case <-timer.C:
+			return nil, nil, false
+		case <-parent.Done():
+			return nil, nil, false
+		case <-registration.Done():
+			return nil, nil, false
+		}
+		s.mu.Lock()
+		if s.lakeCtx != registration || parent.Err() != nil || s.lakeRetiring {
+			s.mu.Unlock()
+			return nil, nil, false
+		}
+	}
+	if s.lakeUsers == 0 {
+		s.lakeDrained = make(chan struct{})
+	}
+	s.lakeUsers++
+	s.mu.Unlock()
+
+	ctx, cancel := context.WithCancel(registration)
+	stop := context.AfterFunc(parent, cancel)
+	if parent.Err() != nil {
+		cancel()
+	}
+	return ctx, sync.OnceFunc(func() {
+		stop()
+		cancel()
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.lakeUsers--
+		if s.lakeUsers == 0 {
+			s.lakeRetiring = false
+			close(s.lakeDrained)
+			s.lakeDrained = nil
+		}
+	}), true
+}
+
+type streamRevision struct {
+	engine uint64
+	camera uint64
+}
+
+func (m *Manager) streamRevision(cam *Camera) streamRevision {
+	return streamRevision{engine: m.engineRevision.Load(), camera: cam.streams.revision.Load()}
 }
 
 // registerStream is the go2rtc half of connectCamera: hand the stream
@@ -29,17 +119,43 @@ type streamSet struct {
 // out so the LAN IP recheck can re-register a camera whose address
 // moved without re-running the resolver it just ran.
 func (m *Manager) registerStream(ctx context.Context, go2rtc *go2rtcmgr.APIClient, cam *Camera) {
+	m.registerStreamAt(ctx, go2rtc, cam, nil)
+}
+
+// An automatic restart may wait behind a manual command. Cover both that
+// case and go2rtc being replaced (possibly at the same API address).
+func (m *Manager) registerStreamAt(ctx context.Context, go2rtc *go2rtcmgr.APIClient, cam *Camera, expected *streamRevision) bool {
+	_, registered := m.registerStreamWhen(ctx, go2rtc, cam, expected, nil)
+	return registered
+}
+
+// claim, when supplied for a watched Lake retry, reserves its cooldown
+// only once the registration has passed the final locked lifecycle checks.
+func (m *Manager) registerStreamWhen(ctx context.Context, go2rtc *go2rtcmgr.APIClient, cam *Camera, expected *streamRevision, claim func() bool) (attempted, registered bool) {
 	cam.streams.mu.Lock()
 	defer cam.streams.mu.Unlock()
 	if cam.streams.removed {
-		return
+		return false, false
 	}
 	if cam.streams.stopped.Load() {
 		m.changeState(cam, StateOffline)
-		return
+		return false, false
 	}
 
 	streamURL, protocol := m.streamSourceFor(cam)
+	var lakeVersion string
+	streamRevision := m.streamRevision(cam)
+	if protocol == "lake" {
+		if current := m.go2rtcClient(); current != nil && current != go2rtc {
+			return false, false
+		}
+		if expected != nil && *expected != streamRevision {
+			return false, false
+		}
+		lakeVersion = strconv.FormatUint(m.lakeSequence.Add(1), 10)
+		source, fragment, _ := strings.Cut(streamURL, "#")
+		streamURL = source + "?stream-version=" + lakeVersion + "#" + fragment
+	}
 	snap := cam.Snapshot()
 
 	m.log.Info().
@@ -57,7 +173,14 @@ func (m *Manager) registerStream(ctx context.Context, go2rtc *go2rtcmgr.APIClien
 	// swaps it into its table, so the old (dead) source pool is already
 	// gone from the name. go2rtc's DELETE handler writes its table
 	// without the lock its readers take.
-	if err := go2rtc.AddStream(ctx, cam.Name(), streamURL); err != nil {
+	if claim != nil && (protocol != "lake" || ctx.Err() != nil || !claim()) {
+		return false, false
+	}
+	err := go2rtc.AddStream(ctx, cam.Name(), streamURL)
+	if lakeVersion != "" && streamRevision.engine != m.engineRevision.Load() {
+		return true, false
+	}
+	if err != nil {
 		backoff := cam.IncrementError()
 		errors := cam.GetErrorCount()
 		if go2rtcmgr.Unreachable(err) {
@@ -68,7 +191,7 @@ func (m *Manager) registerStream(ctx context.Context, go2rtc *go2rtcmgr.APIClien
 				Str("cam", cam.Name()).
 				Dur("backoff", backoff).
 				Msg("go2rtc not reachable; stream not added")
-			return
+			return true, false
 		}
 		m.log.Error().Err(err).
 			Str("cam", cam.Name()).
@@ -78,9 +201,12 @@ func (m *Manager) registerStream(ctx context.Context, go2rtc *go2rtcmgr.APIClien
 			Msg("failed to add stream to go2rtc")
 		m.maybeReportChronic(cam.Name(), errors)
 		m.recordTUTKFailure(cam, protocol)
-		return
+		return true, false
 	}
 
+	cam.streams.revision.Add(1)
+	cam.streams.retireLake()
+	cam.streams.lakeVersion = lakeVersion
 	m.log.Info().
 		Str("cam", cam.Name()).
 		Str("protocol", protocol).
@@ -88,6 +214,7 @@ func (m *Manager) registerStream(ctx context.Context, go2rtc *go2rtcmgr.APIClien
 	m.applySubstreamLocked(ctx, go2rtc, cam)
 	m.applyLightStreamLocked(ctx, go2rtc, cam)
 	m.changeState(cam, StateStreaming)
+	return true, true
 }
 
 // stopStreams removes cam's go2rtc streams and takes it offline until
@@ -96,6 +223,8 @@ func (m *Manager) stopStreams(ctx context.Context, go2rtc *go2rtcmgr.APIClient, 
 	cam.streams.mu.Lock()
 	defer cam.streams.mu.Unlock()
 	cam.streams.stopped.Store(true)
+	cam.streams.revision.Add(1)
+	cam.streams.retireLake()
 	if go2rtc != nil {
 		m.deleteStreamsLocked(ctx, go2rtc, cam)
 	}
@@ -106,7 +235,9 @@ func (m *Manager) stopStreams(ctx context.Context, go2rtc *go2rtcmgr.APIClient, 
 func (m *Manager) startStreams(cam *Camera) {
 	cam.streams.mu.Lock()
 	defer cam.streams.mu.Unlock()
-	cam.streams.stopped.Store(false)
+	if cam.streams.stopped.Swap(false) {
+		cam.streams.revision.Add(1)
+	}
 }
 
 // removeStreams removes cam's go2rtc streams for good: the camera left
@@ -116,6 +247,8 @@ func (m *Manager) removeStreams(ctx context.Context, go2rtc *go2rtcmgr.APIClient
 	cam.streams.mu.Lock()
 	defer cam.streams.mu.Unlock()
 	cam.streams.removed = true
+	cam.streams.revision.Add(1)
+	cam.streams.retireLake()
 	if go2rtc != nil {
 		m.deleteStreamsLocked(ctx, go2rtc, cam)
 	}

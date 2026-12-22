@@ -1,9 +1,6 @@
-# Stage 1: build go2rtc from the IDisposable/go2rtc fork, which adds
-# /api/wyze control and Wyze stream fixes. Releases pin a commit of the
-# fork's edge branch. Edge builds (CI on dev, cycle.sh) pass the branch
-# itself. GO2RTC_REF is a branch, tag or commit; ADD resolves a branch
-# to its head on every build, so a new commit on the branch invalidates
-# the cache.
+# Stage 1: build the pinned go2rtc base with Extended's media fixes.
+# Update the source pin and patch together. The build fails if the patch
+# no longer applies cleanly.
 FROM golang:1.27.5-alpine AS go2rtc-build
 # BuildKit sets TARGETARCH; the legacy builder and some GUI builds
 # (Portainer, NAS apps) don't, so fall back to the build host's arch.
@@ -12,6 +9,9 @@ ARG GO2RTC_REPO=https://github.com/IDisposable/go2rtc.git
 ARG GO2RTC_REF=b8b47131def38d7a1553bbcdcbb95e4f038eb753
 WORKDIR /src
 ADD ${GO2RTC_REPO}#${GO2RTC_REF} /src
+COPY docker/patches/go2rtc-extended.patch /tmp/go2rtc-extended.patch
+RUN apk add --no-cache git && git apply --check /tmp/go2rtc-extended.patch && \
+    git apply --whitespace=error /tmp/go2rtc-extended.patch
 RUN set -eu; \
     ARCH="${TARGETARCH:-$(go env GOARCH)}"; \
     if [ "$ARCH" = "arm" ]; then export GOARM=7; fi; \

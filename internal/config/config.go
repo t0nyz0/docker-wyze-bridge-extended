@@ -152,6 +152,8 @@ type Config struct {
 	// camera. 0 ends it at once.
 	StreamLinger time.Duration
 	LakeLinger   time.Duration
+	// LakeResolutionCheck samples one decoded frame from an already-watched Lake stream.
+	LakeResolutionCheck bool
 	// ModelOverrides is the raw MODEL_OVERRIDES string applied to the
 	// wyzeapi model registry at startup. See wyzeapi.ApplyModelOverrides.
 	ModelOverrides string
@@ -327,6 +329,7 @@ func Load() (*Config, error) {
 		GwellLinger:         envDuration("GWELL_LINGER", 45*time.Second),
 		StreamLinger:        envDuration("STREAM_LINGER", 30*time.Second),
 		LakeLinger:          envDuration("LAKE_LINGER", 15*time.Second),
+		LakeResolutionCheck: envBool("LAKE_RESOLUTION_CHECK", true),
 		ModelOverrides:      env("MODEL_OVERRIDES", ""),
 		WebRTCProfile:       env("WEBRTC_PROFILE", ""),
 		SubstreamWidth:      EvenWidth(envInt("SUBSTREAM_WIDTH", 0)),
