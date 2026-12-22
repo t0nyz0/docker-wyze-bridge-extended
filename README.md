@@ -214,7 +214,7 @@ WYZE_BRIDGE_IMAGE=t0nyz/docker-wyze-bridge-extended:5.7.0-extended.3 \
   docker compose up -d --no-build
 ```
 
-To build locally from that same source, run `docker compose up -d --build` from the tagged checkout.
+To build locally from the tagged source, keep the same image pin and replace `--no-build` with `--build`.
 
 ## Stream URLs
 
