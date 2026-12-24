@@ -21,6 +21,7 @@ import (
 	"github.com/IDisposable/docker-wyze-bridge/internal/gwellctl"
 	"github.com/IDisposable/docker-wyze-bridge/internal/hacore"
 	"github.com/IDisposable/docker-wyze-bridge/internal/issues"
+	"github.com/IDisposable/docker-wyze-bridge/internal/lake"
 	"github.com/IDisposable/docker-wyze-bridge/internal/lanresolve"
 	"github.com/IDisposable/docker-wyze-bridge/internal/mqtt"
 	"github.com/IDisposable/docker-wyze-bridge/internal/proc"
@@ -305,7 +306,7 @@ func main() {
 		webServer.AddSidecar(webui.Sidecar{Name: "gwell_proxy", Label: "gwell-proxy", Restart: gwellProxy.Restart})
 	}
 
-	mqttClient := setupMQTT(ctx, cfg, camMgr, apiClient, go2rtcAPI, go2rtcMgr, gwellProxy)
+	mqttClient := setupMQTT(ctx, cfg, camMgr, apiClient, go2rtcAPI, go2rtcMgr, gwellProxy, webServer.LakeRemote())
 	webhookClient := setupWebhooks(cfg)
 	setupONVIF(ctx, cfg, camMgr, go2rtcAPI)
 
@@ -536,7 +537,7 @@ func (h *gwellProxyHandle) Stop(ctx context.Context) error {
 	}
 }
 
-func setupMQTT(ctx context.Context, cfg *config.Config, camMgr *camera.Manager, apiClient *wyzeapi.Client, go2rtcAPI *go2rtcmgr.APIClient, go2rtcMgr *go2rtcmgr.Manager, gwellProxy *gwellProxyHandle) *mqtt.Client {
+func setupMQTT(ctx context.Context, cfg *config.Config, camMgr *camera.Manager, apiClient *wyzeapi.Client, go2rtcAPI *go2rtcmgr.APIClient, go2rtcMgr *go2rtcmgr.Manager, gwellProxy *gwellProxyHandle, remote *lake.Remote) *mqtt.Client {
 	if !cfg.MQTTEnabled {
 		return nil
 	}
@@ -568,6 +569,7 @@ func setupMQTT(ctx context.Context, cfg *config.Config, camMgr *camera.Manager, 
 	ctl := wyzectl.NewClient(ctlBase, mqttLog)
 	ctl.SetBasicAuth(go2rtcAPI.BasicAuthCreds())
 	mqttClient.SetCameraControl(ctl, cfg.SirenEnabled)
+	mqttClient.SetLakeControl(remote)
 	if cfg.GwellEnabled {
 		mqttClient.SetGwellControl(gwellctl.New(cfg.GwellProxyPort()))
 	}

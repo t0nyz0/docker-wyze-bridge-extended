@@ -56,6 +56,9 @@ func (c *Client) SetCameraControl(ctl cameraControl, sirenEnabled bool) {
 	}
 }
 
+// SetLakeControl connects the live Lake sessions after SetCameraControl.
+func (c *Client) SetLakeControl(remote camcmd.Lake) { c.cmd.Lake = remote }
+
 // SetGwellControl attaches gwell-proxy's settings control.
 func (c *Client) SetGwellControl(g camcmd.Gwell) {
 	c.gwell = g

@@ -22,6 +22,7 @@ type LakeProvider interface {
 
 // lakeSession is the part of lake.Session the shim uses.
 type lakeSession interface {
+	lake.Actor
 	Run(ctx context.Context) error
 	Close()
 }
@@ -115,7 +116,7 @@ func (s *Server) handleShimLakeSignaling(w http.ResponseWriter, r *http.Request)
 		return conn.WriteJSON(lakeMessage{Type: kind, Value: value})
 	}
 
-	session, answer, err := s.startLake(ctx, info, offer.Value, log)
+	session, answer, err := s.startLake(ctx, info, cam.GetAudioOn(), offer.Value, log)
 	if err != nil {
 		if ctx.Err() != nil {
 			log.Debug().Err(err).Msg("lake: go2rtc left before the camera connected")
@@ -128,6 +129,9 @@ func (s *Server) handleShimLakeSignaling(w http.ResponseWriter, r *http.Request)
 	defer session.Close()
 	if ctx.Err() != nil {
 		return
+	}
+	if info.IsBulbCamPan() {
+		defer s.lakeRemote.Attach(name, session)()
 	}
 	if err := reply("webrtc/answer", answer); err != nil {
 		log.Debug().Err(err).Msg("lake: go2rtc left before the answer")
@@ -144,7 +148,7 @@ func (s *Server) handleShimLakeSignaling(w http.ResponseWriter, r *http.Request)
 	ended.Dur("duration", time.Since(start)).Msg("lake: session ended")
 }
 
-func (s *Server) startLake(ctx context.Context, info wyzeapi.CameraInfo, offer string, log zerolog.Logger) (lakeSession, string, error) {
+func (s *Server) startLake(ctx context.Context, info wyzeapi.CameraInfo, audio bool, offer string, log zerolog.Logger) (lakeSession, string, error) {
 	params, err := s.lake.GetLakeSession(ctx, info.MAC, info.Model)
 	if err != nil {
 		return nil, "", err
@@ -152,5 +156,13 @@ func (s *Server) startLake(ctx context.Context, info wyzeapi.CameraInfo, offer s
 	renew := func(ctx context.Context, uid int) (string, error) {
 		return s.lake.RenewLakeToken(ctx, info.MAC, info.Model, uid)
 	}
-	return s.openLake(ctx, params, offer, renew, log)
+	session := *params
+	session.AudioUID = 0
+	if info.IsBulbCamPan() && audio {
+		session.AudioUID = 3
+	}
+	return s.openLake(ctx, &session, offer, renew, log)
 }
+
+// LakeRemote shares the signaling sessions with MQTT controls.
+func (s *Server) LakeRemote() *lake.Remote { return &s.lakeRemote }

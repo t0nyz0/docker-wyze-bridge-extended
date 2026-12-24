@@ -245,3 +245,24 @@ func TestDiscoveryDefaultEntityID(t *testing.T) {
 		}
 	}
 }
+
+func TestLakeSirenDiscovery(t *testing.T) {
+	for _, tc := range []struct {
+		model         string
+		enabled, want bool
+	}{
+		{"HL_BCP", true, true}, {"HL_BCP", false, false}, {"HL_PAN4", true, false},
+	} {
+		got := false
+		c := &Client{topic: "wyze", dtopic: "homeassistant", sirenEnabled: tc.enabled, log: zerolog.Nop(),
+			publishHook: func(topic, payload string, _ bool) {
+				if topic == "homeassistant/siren/AABBCCDDEEFF_alarm/config" {
+					got = strings.Contains(payload, "wyze/bulb/set/alarm") && strings.Contains(payload, "wyze/bulb/state")
+				}
+			}}
+		c.PublishDiscovery(camera.NewCamera(wyzeapi.CameraInfo{Name: "bulb", Model: tc.model, MAC: "AABBCCDDEEFF"}, "hd", true, false))
+		if got != tc.want {
+			t.Errorf("%s enabled=%t discovery=%t", tc.model, tc.enabled, got)
+		}
+	}
+}

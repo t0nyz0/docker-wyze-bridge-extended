@@ -105,7 +105,8 @@ func TestAnswer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	answer, err := o.answer(decode(t, testORTC), object{"uid": 7.0, "ssrcId": 4000000000.0}, "")
+	video := object{"uid": 7.0, "ssrcId": 4000000000.0}
+	answer, err := o.answer(decode(t, testORTC), video, nil, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,10 +127,19 @@ func TestAnswer(t *testing.T) {
 		t.Error("answer has an extension that is not in the offer")
 	}
 
-	if _, err := o.answer(decode(t, testORTC), object{}, ""); err == nil {
+	answer, err = o.answer(decode(t, testORTC), video, object{"uid": 7.0, "ssrcId": 43.0}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, audio, _ := strings.Cut(answer, "m=audio ")
+	if strings.Contains(answer, "a=inactive") || !strings.Contains(audio, "a=sendonly\r\n") || !strings.Contains(audio, "a=ssrc:43 msid:lake lake-audio\r\n") {
+		t.Errorf("answer with audio:\n%s", answer)
+	}
+
+	if _, err := o.answer(decode(t, testORTC), object{}, nil, ""); err == nil {
 		t.Error("no error without an SSRC")
 	}
-	if _, err := o.answer(object{}, object{"ssrcId": 1.0}, ""); err == nil {
+	if _, err := o.answer(object{}, object{"ssrcId": 1.0}, nil, ""); err == nil {
 		t.Error("no error without transport values")
 	}
 }
@@ -328,6 +338,45 @@ func TestSessionPublisherLeaves(t *testing.T) {
 	}
 }
 
+func TestSessionAudioUID(t *testing.T) {
+	old := audioTimeout
+	audioTimeout = 100 * time.Millisecond
+	defer func() { audioTimeout = old }()
+	for name, tt := range map[string]struct {
+		announce func(g *gateway)
+		want     string
+	}{
+		"sound first":    {func(g *gateway) { g.audio(3, 43); g.cameraOnline(); g.audio(cameraUID, 44) }, "a=ssrc:43 "},
+		"sound last":     {func(g *gateway) { g.audio(cameraUID, 44); g.cameraOnline(); g.audio(3, 43) }, "a=ssrc:43 "},
+		"only the empty": {func(g *gateway) { g.audio(cameraUID, 44); g.cameraOnline() }, "a=inactive"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			params := testParams()
+			params.AudioUID = 3
+			g := &gateway{t: t, params: params}
+			g.joined = func(g *gateway) {
+				tt.announce(g)
+				if tt.want != "a=inactive" {
+					g.expectAudio(3, 43)
+				}
+				for m := range g.in {
+					if obj(m["_message"])["stream_type"] == "audio" {
+						t.Error("unexpected audio subscription")
+					}
+				}
+			}
+			s, answer, err := g.open(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if !strings.Contains(answer, tt.want) || strings.Contains(answer, "a=ssrc:44 ") {
+				t.Errorf("answer:\n%s", answer)
+			}
+		})
+	}
+}
+
 func TestSessionSealed(t *testing.T) {
 	params := testParams()
 	params.Sealed = true
@@ -346,6 +395,48 @@ func TestSessionSealed(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.Close()
+}
+
+func TestSealedSirenActions(t *testing.T) {
+	g := &gateway{t: t, params: testParams()}
+	g.params.Sealed = true
+	acted := make(chan struct{})
+	g.joined = func(g *gateway) {
+		g.cameraOnline()
+		<-acted
+		tid := 1
+		for seq := uint16(0); tid <= 2; seq++ {
+			c := string(open(t, g.params, seq, []byte(g.commands(g.expect("data_stream")))))
+			if strings.Contains(c, "check-user") {
+				continue
+			}
+			var m object
+			if err := json.Unmarshal([]byte(c), &m); err != nil {
+				t.Errorf("not one object: %s", c)
+				return
+			}
+			if m["cmd"] != "run_action" || m["action"] != []string{"siren::siren-on", "siren::siren-off"}[tid-1] || obj(m["params"]) == nil || num(m["tid"]) != int64(tid) || num(m["ts"]) == 0 {
+				t.Errorf("action %d: %s", tid, c)
+			}
+			tid++
+		}
+	}
+	s, _, err := g.open(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	var remote Remote
+	defer remote.Attach("bulb", s)()
+	for _, on := range []bool{true, false} {
+		if err := remote.SetSiren(t.Context(), "bulb", on); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(acted)
+	if err := runEnds(t, s, context.Background()); err == nil {
+		t.Error("Run ended with no error")
+	}
 }
 
 func TestSessionRenewsToken(t *testing.T) {
@@ -415,6 +506,67 @@ func TestSessionEndsWithContext(t *testing.T) {
 	case <-left:
 	case <-time.After(5 * time.Second):
 		t.Error("the gateway socket is still open")
+	}
+}
+
+func (g *gateway) audio(uid, ssrc int) {
+	g.send("on_add_audio_stream", object{"uid": uid, "audio": true, "ssrcId": ssrc})
+}
+
+// expectAudio checks the next audio subscription.
+func (g *gateway) expectAudio(uid, ssrc int64) {
+	for {
+		m := g.expect("subscribe")
+		if m == nil {
+			return
+		}
+		sub := obj(m["_message"])
+		if sub["stream_type"] != "audio" {
+			continue
+		}
+		if num(sub["stream_id"]) != uid || num(sub["ssrcId"]) != ssrc {
+			g.t.Errorf("audio subscribe %v", sub)
+		}
+		return
+	}
+}
+
+// viewerUID is another viewer, who talks to the camera.
+const viewerUID = 54321
+
+func TestSessionNoAudio(t *testing.T) {
+	old := audioTimeout
+	audioTimeout = 50 * time.Millisecond
+	defer func() { audioTimeout = old }()
+	for name, wanted := range map[string]bool{"camera has none": true, "not wanted": false} {
+		t.Run(name, func(t *testing.T) {
+			params := testParams()
+			if wanted {
+				params.AudioUID = 3
+			}
+			g := &gateway{t: t, params: params}
+			g.joined = func(g *gateway) {
+				if wanted {
+					g.audio(viewerUID, 99)
+				} else {
+					g.audio(3, 43)
+				}
+				g.cameraOnline()
+				for m := range g.in {
+					if obj(m["_message"])["stream_type"] == "audio" {
+						t.Error("subscribed to audio")
+					}
+				}
+			}
+			s, answer, err := g.open(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer s.Close()
+			if !strings.Contains(answer, "a=ssrc:42 ") || !strings.Contains(answer, "a=inactive") {
+				t.Errorf("answer:\n%s", answer)
+			}
+		})
 	}
 }
 

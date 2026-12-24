@@ -216,8 +216,14 @@ picture can take 20 s or more.
 - **Bundled go2rtc only.** An external go2rtc (`GO2RTC_URL`) must be the
   [IDisposable/go2rtc](https://github.com/IDisposable/go2rtc) fork on the
   same host.
-- **Video only.** There is no audio, talk-back, or pan and tilt control
-  on this path.
+- **Bulb Cam Pan audio.** With audio enabled, the bridge waits up to
+  two seconds after video for UID 3. If it never arrives, the stream
+  stays video-only. Set `AUDIO=false` or use the per-camera switch to
+  disable audio. Pan v4 remains video-only. Lake has no talk-back or PTZ.
+- **Bulb Cam Pan siren.** With `SIREN_ENABLED=true`, keep the stream
+  open for both On and Off. The bridge sends each command over the
+  live session. A successful write does not confirm the physical state.
+  Without a session, the property API returns HTTP 409.
 - **4K packet loss.** If a 4K stream breaks up, make the UDP receive
   buffer of the Docker host larger:
   `sysctl -w net.core.rmem_default=2097152 net.core.rmem_max=2097152`.
@@ -324,7 +330,7 @@ discovery entities:
 | Motion detection | TUTK cameras, and all cameras through the cloud | TUTK first, then the Wyze cloud |
 | Notifications | Cameras that are not devicemgmt models | Wyze cloud |
 | Spotlight | A camera with its own light (Floodlight V2, Bulb Cam) or a light accessory, not the garage door controller | TUTK first, then the Wyze cloud |
-| Siren | TUTK cameras, with `SIREN_ENABLED=true` | TUTK first, then the Wyze cloud |
+| Siren | TUTK cameras and Bulb Cam Pan with `SIREN_ENABLED=true` | TUTK first, then the Wyze cloud. Bulb Cam Pan uses only its live Lake session. |
 | Power on / off, **⟲ Reboot camera** | All cameras | Wyze cloud |
 | Pan cruise, motion tracking, cruise point 1 to 4 | Pan cameras over TUTK | the camera's TUTK session |
 
@@ -728,8 +734,8 @@ SUBSTREAM_GARAGE=true      # SD channel substream for this camera
 ```
 
 With audio off, a TUTK camera's stream has no audio track and no
-intercom. The audio switch (WebUI, MQTT) restarts a streaming TUTK
-camera's stream.
+intercom. The audio switch (WebUI, MQTT) restarts the stream on a
+TUTK camera or Bulb Cam Pan.
 
 Quality can also be set per camera at runtime: the **Video quality**
 table on the Settings page, the HD / SD buttons on a camera's page,

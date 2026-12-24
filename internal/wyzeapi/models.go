@@ -427,3 +427,6 @@ func (c CameraInfo) StreamURL(quality string) string {
 // VerboseStreams adds verbose=true to each wyze:// URL, so go2rtc logs the
 // Wyze handshake. Set once at startup from FORCE_IOTC_DETAIL.
 var VerboseStreams bool
+
+// IsBulbCamPan identifies the Lake model with UID 3 audio and live siren commands.
+func (c CameraInfo) IsBulbCamPan() bool { return c.Model == "HL_BCP" }

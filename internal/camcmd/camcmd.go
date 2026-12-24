@@ -47,6 +47,11 @@ type Gwell interface {
 	SetNightVision(ctx context.Context, mac string, lenses int, mode wyzectl.NightVisionMode) error
 }
 
+// Lake sends siren actions over a live session.
+type Lake interface {
+	SetSiren(ctx context.Context, cam string, on bool) error
+}
+
 // Cloud is the Wyze cloud control. *wyzeapi.Client has it.
 type Cloud interface {
 	SetProperty(cam wyzeapi.CameraInfo, pid, pvalue string) error
@@ -225,6 +230,7 @@ type Sender struct {
 	// Gwell sends Gwell settings for a camera that does not stream over
 	// TUTK.
 	Gwell Gwell
+	Lake  Lake
 	Cloud Cloud
 	Log   zerolog.Logger
 }
@@ -253,6 +259,18 @@ func (s *Sender) Set(ctx context.Context, t Target, property, raw string, applie
 				applied(v.publish)
 			}
 		}
+	}
+	// The Bulb Cam Pan rejects cloud siren actions. Never fall back to
+	// the cloud or report an offline session as a successful command.
+	if property == "siren" && t.Info.IsBulbCamPan() {
+		if s.Lake == nil {
+			return ErrNoRoute
+		}
+		if err := s.Lake.SetSiren(ctx, t.Name, v.n == 1); err != nil {
+			return fmt.Errorf("lake: %w", err)
+		}
+		mark()
+		return nil
 	}
 	local := s.Local
 	if spec.cloud == nil && s.Wake != nil {

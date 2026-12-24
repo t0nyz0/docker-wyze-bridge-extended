@@ -216,6 +216,9 @@ func (c *Client) PublishDiscovery(cam *camera.Camera) {
 
 	// TUTK-only controls require a local IOCtrl session.
 	if !cam.UsesTUTK() {
+		if info.IsBulbCamPan() {
+			c.publishSiren(name, mac, info.Nickname, device)
+		}
 		return
 	}
 	c.publishTutkControls(name, mac, info.Nickname, device, !info.HasGarageDongle())
@@ -348,6 +351,10 @@ func (c *Client) publishTutkControls(name, mac, nickname string, device map[stri
 	maps.Copy(photo, avail)
 	c.publishDiscoveryConfig(fmt.Sprintf("%s/button/%s_take_photo/config", c.dtopic, mac), photo)
 
+	c.publishSiren(name, mac, nickname, device)
+}
+
+func (c *Client) publishSiren(name, mac, nickname string, device map[string]any) {
 	if !c.sirenEnabled {
 		return
 	}
@@ -359,7 +366,12 @@ func (c *Client) publishTutkControls(name, mac, nickname string, device map[stri
 		"payload_on":    "on",
 		"payload_off":   "off",
 	}
-	maps.Copy(alarm, avail)
+	maps.Copy(alarm, map[string]any{
+		"availability_topic":    fmt.Sprintf("%s/%s/state", c.topic, name),
+		"payload_available":     "connected",
+		"payload_not_available": "disconnected",
+		"device":                device,
+	})
 	c.publishDiscoveryConfig(fmt.Sprintf("%s/siren/%s_alarm/config", c.dtopic, mac), alarm)
 }
 

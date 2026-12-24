@@ -17,11 +17,13 @@ import (
 )
 
 type fakeLake struct {
-	err    error
-	run    func(ctx context.Context) error
-	closed chan struct{}
-	offer  string
-	model  string
+	actions   []string
+	actionErr error
+	err       error
+	run       func(ctx context.Context) error
+	closed    chan struct{}
+	offer     string
+	model     string
 }
 
 func (f *fakeLake) GetLakeSession(_ context.Context, _, model string) (*wyzeapi.LakeSession, error) {
@@ -33,6 +35,10 @@ func (f *fakeLake) RenewLakeToken(context.Context, string, string, int) (string,
 	return "", nil
 }
 
+func (f *fakeLake) Action(action string, _ any) error {
+	f.actions = append(f.actions, action)
+	return f.actionErr
+}
 func (f *fakeLake) Run(ctx context.Context) error { return f.run(ctx) }
 func (f *fakeLake) Close()                        { close(f.closed) }
 
@@ -40,6 +46,7 @@ func dialLakeShim(t *testing.T, f *fakeLake, path string, header http.Header) (*
 	t.Helper()
 	srv, _ := testServer(t)
 	injectCam(srv, "pan4", "HL_PAN4")
+	injectCam(srv, "bulb", "HL_BCP")
 	f.closed = make(chan struct{})
 	srv.lake = f
 	srv.openLake = func(_ context.Context, _ *wyzeapi.LakeSession, sdp string, _ lake.Renewer, _ zerolog.Logger) (lakeSession, string, error) {
@@ -165,5 +172,91 @@ func TestShimLakeStopClosesConnectionWaitingForOffer(t *testing.T) {
 		t.Error("signaling socket still open after Stop")
 	} else if timeout, ok := err.(interface{ Timeout() bool }); ok && timeout.Timeout() {
 		t.Error("signaling socket waited for an offer after Stop")
+	}
+}
+
+func TestLakeAudioSelection(t *testing.T) {
+	for _, tc := range []struct {
+		model string
+		on    bool
+		want  int
+	}{
+		{"HL_BCP", true, 3}, {"HL_BCP", false, 0}, {"HL_PAN4", true, 0}, {"HL_PAN4", false, 0},
+	} {
+		srv, _ := testServer(t)
+		f := &fakeLake{}
+		srv.lake = f
+		srv.openLake = func(_ context.Context, p *wyzeapi.LakeSession, _ string, _ lake.Renewer, _ zerolog.Logger) (lakeSession, string, error) {
+			if p.AudioUID != tc.want {
+				t.Errorf("%s audio=%t got UID %d, want %d", tc.model, tc.on, p.AudioUID, tc.want)
+			}
+			return f, "answer", nil
+		}
+		_, _, err := srv.startLake(t.Context(), wyzeapi.CameraInfo{Model: tc.model}, tc.on, "offer", zerolog.Nop())
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestBulbSirenHTTP(t *testing.T) {
+	srv, _ := testServer(t)
+	injectCam(srv, "bulb", "HL_BCP")
+	cloud := &fakeCloud{}
+	srv.cloud = cloud
+	srv.auth = NewAuthMiddleware(true, "tester", "dummy", "")
+	mux := http.NewServeMux()
+	srv.registerRoutes(mux)
+	post := func(prop, value string, authorized bool, want int) {
+		t.Helper()
+		r := httptest.NewRequest("POST", "/api/cameras/bulb/property", strings.NewReader(`{"property":"`+prop+`","value":"`+value+`"}`))
+		if authorized {
+			r.SetBasicAuth("tester", "dummy")
+		}
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("got %d %s, want %d", w.Code, w.Body, want)
+		}
+	}
+	f := &fakeLake{}
+	old := srv.LakeRemote().Attach("bulb", &fakeLake{})
+	detach := srv.LakeRemote().Attach("bulb", f)
+	old()
+	post("alarm", "on", true, 403)
+	srv.cfg.SirenEnabled = true
+	post("siren", "on", false, 401)
+	post("alarm", "invalid", true, 400)
+	post("siren", "on", true, 200)
+	post("alarm", "off", true, 200)
+	if strings.Join(f.actions, ",") != "siren::siren-on,siren::siren-off" {
+		t.Fatal(f.actions)
+	}
+	f.actionErr = errors.New("mock write failed")
+	post("siren", "off", true, 502)
+	detach()
+	post("alarm", "on", true, 409)
+	post("siren", "off", true, 409)
+	if len(cloud.actions) != 0 {
+		t.Fatal("cloud fallback")
+	}
+}
+
+func TestLakeSirenLifetime(t *testing.T) {
+	for _, name := range []string{"pan4", "bulb"} {
+		f := &fakeLake{run: func(ctx context.Context) error { <-ctx.Done(); return ctx.Err() }}
+		srv, conn, _ := dialLakeShim(t, f, "/internal/wyze/lake/"+name, nil)
+		if m := exchangeLakeOffer(t, conn); m.Type != "webrtc/answer" {
+			t.Fatal(m.Type)
+		}
+		err := srv.LakeRemote().SetSiren(t.Context(), name, false)
+		if (err == nil) != (name == "bulb") {
+			t.Fatalf("%s live command: %v", name, err)
+		}
+		_ = conn.Close()
+		waitFor(t, f.closed, "session still open")
+		if err := srv.LakeRemote().SetSiren(t.Context(), name, false); err == nil {
+			t.Fatalf("%s retained a closed session", name)
+		}
 	}
 }

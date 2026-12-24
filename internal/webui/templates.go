@@ -219,7 +219,7 @@ func (s *Server) renderCamera(w http.ResponseWriter, r *http.Request, cam *camer
 		"Notifications":   s.cloud != nil && !snap.Info.UsesDeviceMgmt(),
 		"Power":           s.cloud != nil,
 		"PowerState":      snap.Info.Power,
-		"Siren":           protocolFor(snap.Info, snap.ForceWebRTC) == "tutk" && s.cfg.SirenEnabled,
+		"Siren":           (protocolFor(snap.Info, snap.ForceWebRTC) == "tutk" || snap.Info.IsBulbCamPan()) && s.cfg.SirenEnabled,
 	}
 
 	tmpl, err := template.New("camera").Funcs(templateFuncs).Parse(cameraHTML)

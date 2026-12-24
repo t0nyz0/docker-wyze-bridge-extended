@@ -17,7 +17,7 @@ import (
 // the value to publish as soon as one path applies it; the cloud send
 // goes on after the reply.
 func (s *Server) setCameraProperty(cam *camera.Camera, property, raw string) (string, error) {
-	sender := &camcmd.Sender{Log: s.log}
+	sender := &camcmd.Sender{Log: s.log, Lake: &s.lakeRemote}
 	if ctl := s.ptz.Load(); ctl != nil {
 		sender.Local = ctl
 		sender.Wake = ctl.Woken()

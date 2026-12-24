@@ -44,13 +44,14 @@ const (
 // LakeSession is what one receiver needs to join a camera's Agora channel.
 // It holds secrets: do not log it.
 type LakeSession struct {
-	AppID   string
-	Channel string
-	Token   string
-	UID     int    // the receiver's Agora uid
-	UserID  string // the Wyze account
-	Key     string // media key, 32 characters
-	Salt    []byte // media salt, 32 bytes
+	AudioUID int // zero keeps the session video-only
+	AppID    string
+	Channel  string
+	Token    string
+	UID      int    // the receiver's Agora uid
+	UserID   string // the Wyze account
+	Key      string // media key, 32 characters
+	Salt     []byte // media salt, 32 bytes
 
 	Resolution string // camera::resolution value of the top resolution
 	Sealed     bool   // the camera takes encrypted data stream commands only

@@ -58,3 +58,25 @@ func TestLakeHasNoFallback(t *testing.T) {
 		t.Error("a Lake camera fell back to WebRTC")
 	}
 }
+
+func TestLakeAudioRestart(t *testing.T) {
+	for _, model := range []string{"HL_BCP", "HL_PAN4"} {
+		mgr, _ := newTestManager(t)
+		mgr.cfg.BridgePort = 5080
+		cam := NewCamera(wyzeapi.CameraInfo{Name: "testcam", Model: model, MAC: "AABBCCDDEEFF"}, "hd", true, false)
+		cam.SetState(StateStreaming)
+		mgr.InjectCamera("testcam", cam)
+		api, puts := putRecorder(t)
+		mgr.SetGo2RTCAPI(api)
+		mgr.SetAudio(t.Context(), "testcam", false)
+		mgr.SetAudio(t.Context(), "testcam", false)
+		mgr.SetAudio(t.Context(), "testcam", true)
+		want := 0
+		if model == "HL_BCP" {
+			want = 2
+		}
+		if len(puts()) != want {
+			t.Errorf("%s registrations: %v, want %d", model, puts(), want)
+		}
+	}
+}

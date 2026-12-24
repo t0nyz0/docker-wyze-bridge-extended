@@ -23,6 +23,7 @@ import (
 	"github.com/IDisposable/docker-wyze-bridge/internal/gwellctl"
 	"github.com/IDisposable/docker-wyze-bridge/internal/hacore"
 	"github.com/IDisposable/docker-wyze-bridge/internal/issues"
+	"github.com/IDisposable/docker-wyze-bridge/internal/lake"
 	"github.com/IDisposable/docker-wyze-bridge/internal/safe"
 	"github.com/IDisposable/docker-wyze-bridge/internal/wyzeapi"
 	"github.com/IDisposable/docker-wyze-bridge/internal/wyzectl"
@@ -97,11 +98,12 @@ type Server struct {
 	sockets wsSockets
 	// snapshots holds the one go2rtc frame request in flight per
 	// camera; see handleSnapshot.
-	snapshots snapshotCalls
-	kvs       KVSStreamProvider
-	lake      LakeProvider
-	openLake  lakeOpener
-	issues    *issues.Registry // optional
+	snapshots  snapshotCalls
+	kvs        KVSStreamProvider
+	lakeRemote lake.Remote
+	lake       LakeProvider
+	openLake   lakeOpener
+	issues     *issues.Registry // optional
 	// Metrics data sources — all optional so tests and partial-setup
 	// paths (bring-up before every subsystem wires in) stay legal.
 	recMgr   RecordingObserver

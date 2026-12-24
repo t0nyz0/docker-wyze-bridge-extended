@@ -2,8 +2,8 @@ package camera
 
 import "context"
 
-// SetAudio turns name's audio on or off. A streaming TUTK camera is
-// registered again, because its wyze:// URL carries audio=false.
+// SetAudio turns name's audio on or off. TUTK reads the setting from its URL.
+// Bulb Cam Pan negotiates audio when its Lake session starts.
 func (m *Manager) SetAudio(ctx context.Context, name string, on bool) {
 	cam := m.GetCamera(name)
 	if cam == nil {
@@ -15,7 +15,7 @@ func (m *Manager) SetAudio(ctx context.Context, name string, on bool) {
 	if before == on || cam.GetState() != StateStreaming {
 		return
 	}
-	if _, protocol := m.streamSourceFor(cam); protocol != "tutk" {
+	if _, protocol := m.streamSourceFor(cam); protocol != "tutk" && !(protocol == "lake" && cam.GetInfo().IsBulbCamPan()) {
 		return
 	}
 	go2rtc := m.go2rtcClient()

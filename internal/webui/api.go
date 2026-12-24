@@ -308,6 +308,9 @@ func (s *Server) handleAPICameraAction(w http.ResponseWriter, r *http.Request) {
 		published, err := s.setCameraProperty(cam, body.Property, body.Value)
 		if err != nil {
 			status := http.StatusBadGateway
+			if body.Property == "siren" && cam.GetInfo().IsBulbCamPan() && errors.Is(err, wyzectl.ErrCameraOffline) {
+				status = http.StatusConflict
+			}
 			if errors.Is(err, camcmd.ErrNoRoute) || errors.Is(err, camcmd.ErrGarageDongle) {
 				status = http.StatusServiceUnavailable
 			}

@@ -283,3 +283,29 @@ func TestDispatchSet_LocalCameraSettings(t *testing.T) {
 		t.Errorf("invalid bitrate was sent: %v", ctl.settings)
 	}
 }
+
+func TestBulbSirenRouting(t *testing.T) {
+	cam := camera.NewCamera(wyzeapi.CameraInfo{Name: "bulb", Model: "HL_BCP"}, "hd", true, false)
+	local, remote := &fakeControl{}, &fakeControl{}
+	c := testClient(cam, local, false)
+	c.SetLakeControl(remote)
+	c.dispatchSet("bulb", "alarm", "on")
+	settle(t, c, "bulb")
+	if remote.sirenHit {
+		t.Fatal("disabled siren reached Lake")
+	}
+	c.sirenEnabled = true
+	for _, tc := range []struct {
+		prop, value string
+		on          bool
+	}{
+		{"alarm", "on", true}, {"siren", "off", false},
+	} {
+		remote.sirenHit = false
+		c.dispatchSet("bulb", tc.prop, tc.value)
+		settle(t, c, "bulb")
+		if !remote.sirenHit || remote.sirenOn != tc.on || local.sirenHit {
+			t.Fatalf("wrong route or value for %s", tc.value)
+		}
+	}
+}
