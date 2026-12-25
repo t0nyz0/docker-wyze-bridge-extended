@@ -1,14 +1,14 @@
-name: Promote tested .3 amd64 preview to GHCR
+name: Promote tested .4 amd64 preview to GHCR
 
 on:
   push:
-    branches: [release-ghcr-5.7.0-extended.3]
+    branches: [release-ghcr-5.7.0-extended.4]
 
 permissions:
   contents: read
   packages: write
 
-concurrency: ghcr-5.7.0-extended.3
+concurrency: ghcr-5.7.0-extended.4
 
 jobs:
   promote:
@@ -16,18 +16,18 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ github.token }}
-      TARGET: ghcr.io/t0nyz0/docker-wyze-bridge-extended:5.7.0-extended.3
-      SOURCE: docker-wyze-bridge-extended:5.7.0-extended.3
-      SHA256: 8a252fd03b48c06d3b17cb06fb1312b98de2478842efab8d7be66f0ea4f30026
+      TARGET: ghcr.io/t0nyz0/docker-wyze-bridge-extended:5.7.0-extended.4
+      SOURCE: docker-wyze-bridge-extended:5.7.0-extended.4
+      SHA256: ae684c4404960cff9badeeb5ebf6053939c563760332316283a0050698847e64
     steps:
       - name: Verify the release asset and promote the saved image
         shell: bash
         run: |
           set -euo pipefail
-          archive="$RUNNER_TEMP/extended.3-linux-amd64.tar.gz"
+          archive="$RUNNER_TEMP/extended.4-linux-amd64.tar.gz"
           curl --fail --silent --show-error --location --retry 2 \
             --output "$archive" \
-            "https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/download/v5.7.0-extended.3/docker-wyze-bridge-extended_5.7.0-extended.3_linux-amd64.tar.gz"
+            "https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/download/v5.7.0-extended.4/docker-wyze-bridge-extended_5.7.0-extended.4_linux-amd64.tar.gz"
           printf '%s  %s\n' "$SHA256" "$archive" | sha256sum --check --strict
           docker load --input "$archive"
 
