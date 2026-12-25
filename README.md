@@ -1,9 +1,12 @@
-# Docker Wyze Bridge
+# Docker Wyze Bridge Extended
 
-[![GitHub release (latest by date)](https://img.shields.io/github/v/release/idisposable/docker-wyze-bridge?logo=github)](https://github.com/idisposable/docker-wyze-bridge/releases/latest)
-[![GHCR Package](https://img.shields.io/badge/ghcr-package-blue?logo=github)](https://ghcr.io/t0nyz0/docker-wyze-bridge-extended)
-[![Docker](https://github.com/t0nyz0/docker-wyze-bridge-extended/actions/workflows/docker-image.yml/badge.svg)](https://github.com/t0nyz0/docker-wyze-bridge-extended/actions/workflows/docker-image.yml)
-[![Home Assistant Add-on](https://img.shields.io/badge/home_assistant-add--on-blue.svg?logo=homeassistant&logoColor=white)](./docs/user_guide/install_ha.md)
+[![Pan v4 preview](https://img.shields.io/badge/Pan%20v4-preview-blue)](https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/tag/v5.7.0-extended.4) [![Docker Hub](https://img.shields.io/badge/Docker%20Hub-image-blue?logo=docker)](https://hub.docker.com/r/t0nyz/docker-wyze-bridge-extended) [![GHCR](https://img.shields.io/badge/GHCR-image-blue?logo=github)](https://github.com/users/t0nyz0/packages/container/package/docker-wyze-bridge-extended)
+
+**Linux/amd64 preview.** Version `5.7.0-extended.4` adds Bulb Cam Pan audio and siren controls. Automated tests passed. Both features still need physical Bulb Cam Pan validation. [Release notes and verified downloads](https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/tag/v5.7.0-extended.4)
+
+```bash
+docker pull t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4
+```
 
 Local WebRTC / RTSP / HLS bridge for Wyze cameras. No modifications, no
 special firmware, no cloud dependency for streaming (TUTK + OG cameras
@@ -13,11 +16,6 @@ signaling but the media still flows directly to you).
 Built in **pure Go** on top of [go2rtc](https://github.com/IDisposable/go2rtc) (our fork of AlexxIT/go2rtc).
 No Python, no binary SDKs, no C code beyond the `ffmpeg` used for
 snapshot extraction and MP4 recording. Docker image ~65 MB.
-
-![Supports amd64](https://img.shields.io/badge/amd64-yes-success.svg)
-![Supports arm64v8](https://img.shields.io/badge/arm64v8-yes-success.svg)
-![Apple Silicon](https://img.shields.io/badge/apple_silicon-yes-success.svg)
-![Home Assistant Add-on](https://img.shields.io/badge/home_assistant-add--on-blue.svg?logo=homeassistant&logoColor=white)
 
 > [!IMPORTANT]
 > You need a Wyze Developer API ID **and** Key, not just your account
@@ -423,7 +421,7 @@ docker run --restart unless-stopped \
   -e WYZE_API_ID=your-api-id \
   -e WYZE_API_KEY=your-api-key \
   -v "$PWD/config:/config" \
-  ghcr.io/t0nyz0/docker-wyze-bridge-extended:5.7.0-extended.3
+  t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4
 ```
 
 Then open `http://localhost:5080` for the WebUI. Keep the `/config`
@@ -457,19 +455,14 @@ restarts it.
 > camera's IP, e.g. `sudo ufw allow proto udp from 192.168.1.60`
 > (one rule per camera; a DHCP reservation keeps the address fixed).
 
-## Docker image tags
+## Preview images
 
-Extended's release image is named `ghcr.io/t0nyz0/docker-wyze-bridge-extended`.
-For a local checkout, `docker compose up -d --build` builds the
-same pinned go2rtc revision and applies `docker/patches/go2rtc-extended.patch`.
+Both registries serve the same Linux/amd64 image.
 
-| Tag | What it is | When to use |
-| --- | ---------- | ----------- |
-| `latest` | Newest released stable version. Auto-advanced by CI when a new `v*.*.*` tag is pushed. | Default for most users. |
-| `4`, `4.5`, `4.5.0` | Semver-narrowed pins for the same release. `4.5` follows the newest 4.5.x patch, `4` follows the newest 4.x.y. | Pin the compatibility window you want. |
-| `main` | HEAD of the `main` branch. **May advance between tagged releases** because CI commits `[skip ci]` version-bumps to the edge add-on config on `main`. The bridge code itself matches `latest`; the extra commits are add-on metadata. | Only if you need something merged to `main` between tags. |
-| `edge` | HEAD of the `dev` branch. Bleeding-edge, may be unstable, refreshed by every dev push. Uses the same pinned and patched go2rtc source as the release build. Also published as `X.Y.Z-edgeYYYYMMDDHHMM` per build. | Testing unreleased fixes; HA add-on's "Wyze Bridge (Edge)" pins to this. |
-| `sha-<40-char>` | Immutable per-commit pin. | Rollbacks, reproducible deployments. |
+| Registry | Image |
+| --- | --- |
+| Docker Hub | `t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4` |
+| GHCR | `ghcr.io/t0nyz0/docker-wyze-bridge-extended:5.7.0-extended.4` |
 
 ## Docker Compose
 
@@ -478,7 +471,7 @@ same pinned go2rtc revision and applies `docker/patches/go2rtc-extended.patch`.
 ```yaml
 services:
   wyze-bridge:
-    image: ghcr.io/t0nyz0/docker-wyze-bridge-extended:5.7.0-extended.3
+    image: t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4
     restart: unless-stopped
     # network_mode: host      # Uncomment for TUTK / doorbell users
                               #  hit by Docker bridge NAT dropping the
@@ -513,26 +506,17 @@ The image has a `HEALTHCHECK` on `/api/health` (every 30s, after a 60s
 start period). `docker ps` shows `unhealthy` when the WebUI stops
 answering. A tool such as autoheal can then restart the container.
 
-**Option B — build from source**. Clone the repo and use the shipped
-[`docker-compose.yml`](docker-compose.yml) — it's already wired to
-build the image locally from the current `docker/Dockerfile`:
+**Option B — use the Compose file from the `.4` checkout**
 
 ```bash
-git clone https://github.com/t0nyz0/docker-wyze-bridge-extended.git
+git clone --branch v5.7.0-extended.4 https://github.com/t0nyz0/docker-wyze-bridge-extended.git
 cd docker-wyze-bridge-extended
-# Fill in credentials in docker-compose.yml (or a .env file)
-docker compose up -d --build
+# Fill in your Wyze settings in .env or docker-compose.yml.
+WYZE_BRIDGE_IMAGE=t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4 \
+  docker compose up -d --no-build
 ```
 
-Same environment / volumes / ports as Option A, just built from
-whatever revision you have checked out. Useful for testing unmerged
-branch changes.
-
-**Architectures.** We publish `linux/amd64` and `linux/arm64` only.
-32-bit ARM (`linux/arm/v7`, RPi 3 / RPi Zero 2 32-bit) isn't shipped
-— the CI build failed on a go2rtc-fetch / base-image incompatibility
-and hasn't been re-attempted. A native local build on an armv7 host
-may work, but is unsupported.
+To build locally from the tagged source, keep the same image pin and replace `--no-build` with `--build`.
 
 ## Stream URLs
 
@@ -613,7 +597,7 @@ single `STREAM_AUTH` user with no camera list, else
 [![Open your Home Assistant instance and show the add add-on repository dialog with a specific repository URL pre-filled.](https://my.home-assistant.io/badges/supervisor_add_addon_repository.svg)](https://my.home-assistant.io/redirect/supervisor_add_addon_repository/?repository_url=https%3A%2F%2Fgithub.com%2FIDisposable%2Fdocker-wyze-bridge)
 
 Click the badge (on a machine that can reach your HA instance) to
-open the add-on store with this repo pre-filled. Then pick a channel:
+open the upstream add-on repository. Its channels are
 **Wyze Bridge** (stable, tracks `main`) or **Wyze Bridge (Edge)**
 (experimental, tracks `dev`). Setup docs live next to each add-on:
 [stable](home_assistant/wyze_bridge/DOCS.md) /

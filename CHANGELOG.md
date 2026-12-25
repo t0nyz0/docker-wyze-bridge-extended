@@ -1,6 +1,6 @@
 # Extended changelog
 
-## Unreleased · Bulb Cam Pan
+## 5.7.0-extended.4 · Linux/amd64 preview · Bulb Cam Pan
 
 - Negotiate Lake audio for HL_BCP only. Subscribe to UID 3 with its
   advertised SSRC whether it arrives before or after video. Leave audio
@@ -33,3 +33,5 @@ Thanks to Bryan Seitz (seitzbg) for the earlier [Bulb Cam Pan work](https://gith
 - Physical audio, Frigate recording, siren operation and recovery from
   360p remain unverified on this branch. The synthetic video stream
   exercised the embedded media server independently of Lake signaling.
+
+The deployed feature commit passed checks on three cameras, including native 4K Pan v4 video and the independent 1080p H.264 relay.
