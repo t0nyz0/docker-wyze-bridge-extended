@@ -1,5 +1,25 @@
 # Extended changelog
 
+## 5.7.0-extended.5 · Linux/amd64 prerelease
+
+- Save per-camera settings on the Bridge tab. Default restores the configured value. Audio choices persist across restarts.
+- Cam Pan Duo gains separate lens streams and independent night vision controls. Gwell discovery, color handling and settings readback have been updated.
+- Battery cameras avoid automatic wake by default. Stop persists until Start or Reconnect. Dashboard tiles now offer Reconnect.
+- ONVIF serializes PTZ moves and retries failed stops. Pan v3 directions follow the picture orientation.
+- Native camera RTSP and remote TUTK lookup are optional. Experimental Lake H.264 requires explicit opt-in on ME_DB1. H.265 remains the default.
+- Alert downloads recognize JPEG and MP4 when the content type is generic and reject files over 100 MiB.
+- Updated brightness scaling and controls across the WebUI, MQTT, ONVIF and Home Assistant. Retained Bulb Cam Pan audio, native Pan v4 4K HEVC and the independent H.264 relay.
+
+### Validation and limits
+
+The candidate passed 24 Go packages, race checks, vet, 17 WebUI tests, Home Assistant configuration checks, Docker decoding and isolated settings persistence tests. Three physical cameras streamed through Scrypted. Pan v4 delivered 3840x2160 HEVC video only with a separate 1920x1080 H.264 relay. Both Cam v4 feeds delivered 2560x1440 H.264 with AAC. HomeKit live video was confirmed.
+
+Recorded HomeKit playback and new model-specific hardware behavior remain unverified, including Duo lens controls, battery wake, Pan v3 motion, lighting, Bulb Cam Pan audio and siren, and experimental connection modes.
+
+Back up wyze-bridge.state.json privately before upgrading and before downgrading. Earlier builds discard saved camera options, stopped cameras and assigned ONVIF ports on save.
+
+See DOCS/EXTENDED-CANDIDATE.md for options and AGPLv3 attribution to Marc Brooks and contributors, including the additional go2rtc controls patch.
+
 ## 5.7.0-extended.4 · Linux/amd64 preview · Bulb Cam Pan
 
 - Negotiate Lake audio for HL_BCP only. Subscribe to UID 3 with its

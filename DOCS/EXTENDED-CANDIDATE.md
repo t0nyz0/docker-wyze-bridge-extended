@@ -1,6 +1,6 @@
-# Extended candidate · isolated review
+# Extended 5.7.0-extended.5 · preview
 
-Based on Extended 5.7.0-extended.4 (a441e19). No release tag or deployment.
+Based on Extended 5.7.0-extended.4 (a441e19). See the changelog for subsequent live validation and downgrade precautions.
 
 ## Changes for review
 
@@ -23,7 +23,7 @@ All 24 Go packages passed normally and with the race detector, plus vet, both HA
 
 The isolated linux/amd64 image served the WebUI and decoded 16 frames each of synthetic 3840x2160 HEVC and relayed 1920x1080 H.264. A 640x720 stacked fixture produced two 640x360 lens streams. Cloud authentication was unavailable by design.
 
-No actual cameras, credentials, motors, sirens, cloud commands, HomeKit, HA installation or internet camera connections were tested. Hardware validation remains open for all changed routes, especially Duo lens order and color, per-lens controls, Pan v3 movement, battery wake behavior, lighting, native RTSP, remote TUTK and ME_DB1 video. No physical resolution recovery claim.
+During isolated testing, no actual cameras, credentials, motors, sirens, cloud commands, HomeKit, HA installation or internet camera connections were tested. Hardware validation remains open for new model-specific routes, especially Duo lens order and color, per-lens controls, Pan v3 movement, battery wake behavior, lighting, native RTSP, remote TUTK and ME_DB1 video. No physical resolution recovery claim.
 
 ## Provenance
 

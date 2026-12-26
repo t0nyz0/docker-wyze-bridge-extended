@@ -2,12 +2,12 @@
 
 [Unreleased candidate changes, settings and test limits](DOCS/EXTENDED-CANDIDATE.md)
 
-[![Pan v4 preview](https://img.shields.io/badge/Pan%20v4-preview-blue)](https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/tag/v5.7.0-extended.4) [![Docker Hub](https://img.shields.io/badge/Docker%20Hub-image-blue?logo=docker)](https://hub.docker.com/r/t0nyz/docker-wyze-bridge-extended) [![GHCR](https://img.shields.io/badge/GHCR-image-blue?logo=github)](https://github.com/users/t0nyz0/packages/container/package/docker-wyze-bridge-extended)
+[![Pan v4 preview](https://img.shields.io/badge/Pan%20v4-preview-blue)](https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/tag/v5.7.0-extended.5) [![Docker Hub](https://img.shields.io/badge/Docker%20Hub-image-blue?logo=docker)](https://hub.docker.com/r/t0nyz/docker-wyze-bridge-extended) [![GHCR](https://img.shields.io/badge/GHCR-image-blue?logo=github)](https://github.com/users/t0nyz0/packages/container/package/docker-wyze-bridge-extended)
 
-**Linux/amd64 preview.** Version `5.7.0-extended.4` adds Bulb Cam Pan audio and siren controls. Automated tests passed. Both features still need physical Bulb Cam Pan validation. [Release notes and verified downloads](https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/tag/v5.7.0-extended.4)
+**Linux/amd64 preview.** Version `5.7.0-extended.5` adds [persistent camera settings, Duo lenses and optional connection modes](DOCS/EXTENDED-CANDIDATE.md). Back up your state file before upgrading or downgrading. [Release notes and verified downloads](https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/tag/v5.7.0-extended.5)
 
 ```bash
-docker pull t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4
+docker pull t0nyz/docker-wyze-bridge-extended:5.7.0-extended.5
 ```
 
 Local WebRTC / RTSP / HLS bridge for Wyze cameras. No modifications, no
@@ -423,7 +423,7 @@ docker run --restart unless-stopped \
   -e WYZE_API_ID=your-api-id \
   -e WYZE_API_KEY=your-api-key \
   -v "$PWD/config:/config" \
-  t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4
+  t0nyz/docker-wyze-bridge-extended:5.7.0-extended.5
 ```
 
 Then open `http://localhost:5080` for the WebUI. Keep the `/config`
@@ -463,8 +463,8 @@ Both registries serve the same Linux/amd64 image.
 
 | Registry | Image |
 | --- | --- |
-| Docker Hub | `t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4` |
-| GHCR | `ghcr.io/t0nyz0/docker-wyze-bridge-extended:5.7.0-extended.4` |
+| Docker Hub | `t0nyz/docker-wyze-bridge-extended:5.7.0-extended.5` |
+| GHCR | `ghcr.io/t0nyz0/docker-wyze-bridge-extended:5.7.0-extended.5` |
 
 ## Docker Compose
 
@@ -473,7 +473,7 @@ Both registries serve the same Linux/amd64 image.
 ```yaml
 services:
   wyze-bridge:
-    image: t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4
+    image: t0nyz/docker-wyze-bridge-extended:5.7.0-extended.5
     restart: unless-stopped
     # network_mode: host      # Uncomment for TUTK / doorbell users
                               #  hit by Docker bridge NAT dropping the
@@ -511,10 +511,10 @@ answering. A tool such as autoheal can then restart the container.
 **Option B — use the Compose file from the `.4` checkout**
 
 ```bash
-git clone --branch v5.7.0-extended.4 https://github.com/t0nyz0/docker-wyze-bridge-extended.git
+git clone --branch v5.7.0-extended.5 https://github.com/t0nyz0/docker-wyze-bridge-extended.git
 cd docker-wyze-bridge-extended
 # Fill in your Wyze settings in .env or docker-compose.yml.
-WYZE_BRIDGE_IMAGE=t0nyz/docker-wyze-bridge-extended:5.7.0-extended.4 \
+WYZE_BRIDGE_IMAGE=t0nyz/docker-wyze-bridge-extended:5.7.0-extended.5 \
   docker compose up -d --no-build
 ```
 
