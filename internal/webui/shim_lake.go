@@ -130,8 +130,8 @@ func (s *Server) handleShimLakeSignaling(w http.ResponseWriter, r *http.Request)
 	if ctx.Err() != nil {
 		return
 	}
-	if info.IsBulbCamPan() {
-		defer s.lakeRemote.Attach(name, session)()
+	if info.IsLakeStreamer() {
+		defer s.lakeRemote.Attach(name, session, info.HasLakeSiren())()
 	}
 	if err := reply("webrtc/answer", answer); err != nil {
 		log.Debug().Err(err).Msg("lake: go2rtc left before the answer")
@@ -165,4 +165,4 @@ func (s *Server) startLake(ctx context.Context, info wyzeapi.CameraInfo, audio b
 }
 
 // LakeRemote shares the signaling sessions with MQTT controls.
-func (s *Server) LakeRemote() *lake.Remote { return &s.lakeRemote }
+func (s *Server) LakeRemote() *lake.Remote { return s.lakeRemote }

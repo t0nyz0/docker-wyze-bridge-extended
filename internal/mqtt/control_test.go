@@ -2,7 +2,9 @@ package mqtt
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"testing"
 	"time"
 
@@ -70,12 +72,32 @@ func (f *fakeControl) SetCruisePoints(_ context.Context, _ string, points []wyze
 	f.points = points
 	return nil
 }
-func (f *fakeControl) SetMotionTracking(context.Context, string, bool) error { return nil }
+func (f *fakeControl) SetMotionTracking(_ context.Context, cam string, on bool) error {
+	f.settings = append(f.settings, fmt.Sprintf("%s:motion_tracking=%v", cam, on))
+	return nil
+}
+func (f *fakeControl) SetSwitch(_ context.Context, cam, name string, on bool) error {
+	f.settings = append(f.settings, fmt.Sprintf("%s:%s=%v", cam, name, on))
+	return nil
+}
+func (f *fakeControl) SetPercent(_ context.Context, cam, name string, v int) error {
+	f.settings = append(f.settings, fmt.Sprintf("%s:%s=%d", cam, name, v))
+	return nil
+}
+func (f *fakeControl) SetLight(context.Context, string, wyzectl.LightInfo) error { return nil }
 func (f *fakeControl) SetNightVision(_ context.Context, _ string, m wyzectl.NightVisionMode) error {
 	f.nightVision = m
 	return nil
 }
-func (f *fakeControl) SetIRLED(context.Context, string, bool) error          { return nil }
+func (f *fakeControl) SetIRLED(context.Context, string, bool) error { return nil }
+func (f *fakeControl) SetIRRange(_ context.Context, cam string, r wyzectl.IRRange) error {
+	f.settings = append(f.settings, fmt.Sprintf("%s:ir_range=%s", cam, r))
+	return nil
+}
+func (f *fakeControl) SetNightTrigger(_ context.Context, cam string, v wyzectl.NightTrigger) error {
+	f.settings = append(f.settings, fmt.Sprintf("%s:night_trigger=%s", cam, v))
+	return nil
+}
 func (f *fakeControl) SetHorizontalFlip(context.Context, string, bool) error { return nil }
 func (f *fakeControl) SetVerticalFlip(context.Context, string, bool) error   { return nil }
 func (f *fakeControl) SetStatusLight(_ context.Context, cam string, on bool) error {
@@ -284,14 +306,89 @@ func TestDispatchSet_LocalCameraSettings(t *testing.T) {
 	}
 }
 
+type fakeLakeControl struct{ calls []string }
+
+func (f *fakeLakeControl) Step(_ context.Context, cam string, dir wyzectl.RotationDirection, deg int) error {
+	f.calls = append(f.calls, fmt.Sprintf("%s step %d %d", cam, dir, deg))
+	return nil
+}
+
+func (f *fakeLakeControl) GoToPoint(cam string, info wyzeapi.CameraInfo, n int) error {
+	if n > 2 {
+		return errors.New("no such waypoint")
+	}
+	f.calls = append(f.calls, fmt.Sprintf("%s %s point %d", cam, info.Model, n))
+	return nil
+}
+
+func (f *fakeLakeControl) SetSiren(_ context.Context, cam string, on bool) error {
+	f.calls = append(f.calls, fmt.Sprintf("%s siren %t", cam, on))
+	return nil
+}
+
+func (f *fakeLakeControl) SetLight(_ context.Context, cam, property string, on bool) error {
+	f.calls = append(f.calls, fmt.Sprintf("%s %s %t", cam, property, on))
+	return nil
+}
+
+// The Lake control reaches the siren in either order of the two setters.
+func TestLakeSiren(t *testing.T) {
+	for _, lakeFirst := range []bool{true, false} {
+		cam := camera.NewCamera(wyzeapi.CameraInfo{Name: "bulb", MAC: "AABB", Model: "HL_BCP"}, "hd", true, false)
+		ctl := &fakeControl{}
+		c := testClient(cam, ctl, true)
+		published := map[string]string{}
+		c.publishHook = func(topic, payload string, _ bool) { published[topic] = payload }
+		l := &fakeLakeControl{}
+		c.SetLakeControl(l)
+		if lakeFirst {
+			c.SetCameraControl(ctl, true)
+		}
+		c.dispatchSet("bulb", "alarm", "on")
+		settle(t, c, "bulb")
+		if !slices.Equal(l.calls, []string{"bulb siren true"}) || published["wyze/bulb/alarm"] != "on" {
+			t.Errorf("lake first %v: calls %v, published %v", lakeFirst, l.calls, published)
+		}
+	}
+}
+
+func TestLakePanCommands(t *testing.T) {
+	c, published := recordingClient()
+	l := &fakeLakeControl{}
+	c.SetLakeControl(l)
+	cam := camera.NewCamera(wyzeapi.CameraInfo{Name: "pan", MAC: "AABB", Model: "HL_PAN4"}, "hd", true, false)
+	for _, cmd := range [][2]string{
+		{"rotary_action", "left,40"}, {"rotary_action", "sideways"},
+		{"cruise_point", "2"}, {"cruise_point", "3"}, {"cruise_point", "x"},
+		{"pan_cruise", "on"}, {"ptz_position", "20,175"},
+	} {
+		c.applyTutkSet("pan", cam, cmd[0], cmd[1])
+	}
+	want := []string{"pan step 1 15", "pan HL_PAN4 point 2"}
+	if !slices.Equal(l.calls, want) {
+		t.Errorf("calls %v, want %v", l.calls, want)
+	}
+	if len(published) != 1 || published["wyze/pan/cruise_point"] != "2" {
+		t.Errorf("published %v", published)
+	}
+
+	c.PublishDiscovery(cam)
+	if published["homeassistant/select/AABB_cruise_point/config"] == "" {
+		t.Error("no cruise point select")
+	}
+	if published["homeassistant/switch/AABB_pan_cruise/config"] != "" {
+		t.Error("pan cruise switch on a Lake camera")
+	}
+}
+
 func TestBulbSirenRouting(t *testing.T) {
 	cam := camera.NewCamera(wyzeapi.CameraInfo{Name: "bulb", Model: "HL_BCP"}, "hd", true, false)
-	local, remote := &fakeControl{}, &fakeControl{}
+	local, remote := &fakeControl{}, &fakeLakeControl{}
 	c := testClient(cam, local, false)
 	c.SetLakeControl(remote)
 	c.dispatchSet("bulb", "alarm", "on")
 	settle(t, c, "bulb")
-	if remote.sirenHit {
+	if len(remote.calls) != 0 {
 		t.Fatal("disabled siren reached Lake")
 	}
 	c.sirenEnabled = true
@@ -301,10 +398,10 @@ func TestBulbSirenRouting(t *testing.T) {
 	}{
 		{"alarm", "on", true}, {"siren", "off", false},
 	} {
-		remote.sirenHit = false
+		remote.calls = nil
 		c.dispatchSet("bulb", tc.prop, tc.value)
 		settle(t, c, "bulb")
-		if !remote.sirenHit || remote.sirenOn != tc.on || local.sirenHit {
+		if !slices.Equal(remote.calls, []string{fmt.Sprintf("bulb siren %t", tc.on)}) || local.sirenHit {
 			t.Fatalf("wrong route or value for %s", tc.value)
 		}
 	}

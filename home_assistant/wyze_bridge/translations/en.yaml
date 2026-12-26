@@ -96,6 +96,13 @@ configuration:
         description: >-
           How often streaming cameras are re-verified, e.g. 2m or 90s. 0
           disables. Default 2m.
+      tutk_remote:
+        name: Cameras on Another Network
+        description: >-
+          When a TUTK camera is not on this network, ask the TUTK servers
+          for its address and connect over the internet. No port forwarding
+          is necessary. When off, the bridge connects to TUTK cameras only
+          on this network. Default off.
       webrtc_profile:
         name: WebRTC Profile
         description: >-
@@ -134,6 +141,13 @@ configuration:
           camera, camera.wyze_<mac>_live, with its RTSP stream, so Home
           Assistant cards can play it live. Turning it off does not remove
           them; delete them in Devices & services.
+      split_lenses:
+        name: One Camera for Each Lens
+        description: >-
+          Default on. A Cam Pan Duo sends the pictures of its two lenses in
+          one picture. When on, each lens is also a camera of its own,
+          <camera>_lens1 (top) and <camera>_lens2 (bottom). The stream of a
+          lens uses CPU while someone watches it outside the WebUI.
       options:
         name: Per-Camera Overrides
         description: >-
@@ -150,28 +164,60 @@ configuration:
             description: hd or sd
           audio:
             name: Audio
-            description: Stream audio for this camera. Off, a TUTK camera has no audio track and no intercom
+            description: Stream audio for this camera. Off, a TUTK or Lake camera has no audio track and no intercom
           record:
             name: Record
             description: Record this camera, whatever Record All Cameras says
           webrtc_profile:
             name: WebRTC Profile
             description: WebRTC profile for this camera, e.g. 2k
+          rtsp_url:
+            name: RTSP URL
+            description: >-
+              Take the video from the RTSP server of the camera (V3, Pan v3
+              or V4 on recent firmware). The address that the Wyze app
+              shows, with the login in front, e.g.
+              rtsp://user:password@192.168.1.20:554/stream0
           onvif_port:
             name: ONVIF Port
             description: >-
-              A port of its own for this camera's ONVIF device, for
-              clients that do not use the path
+              A fixed port for this camera's ONVIF device. Camera Ports in
+              the ONVIF section does this for all cameras. For the substream,
+              add an entry with _sub at the end of the camera name
           substream_width:
             name: Substream Width
             description: >-
               Width of this camera's <camera>_sub stream, in place of
               go2rtc's Substream Width. 0 turns it off for this camera.
+          substream_codec:
+            name: Substream Codec
+            description: >-
+              h264 makes this camera's <camera>_sub stream H.264 in the full
+              size of the camera, for an H.265 camera and an NVR that needs
+              H.264. It uses much CPU while watched. Leave this entry's
+              Substream Width empty. none turns it off for this camera.
           substream:
             name: SD Substream
             description: >-
               Turns the SD channel substream on or off for this camera, in
               place of go2rtc's SD Substream.
+          split_lenses:
+            name: One Camera for Each Lens
+            description: >-
+              Turns the cameras for each lens on or off for this camera, in
+              place of the option for all cameras.
+          ptz_invert:
+            name: Invert Pan and Tilt
+            description: >-
+              yes changes left with right and up with down. no does not.
+              follow uses the camera's Rotate 180 setting. Empty is follow
+              for the Pan v3 and no for the other models.
+          auto_wake:
+            name: Wake by Itself
+            description: >-
+              When on, the dashboard plays this camera and interval
+              snapshots include it. Empty is off for a battery camera and
+              on for the others. Set it to on for a doorbell on wires.
           record_cmd:
             name: Record Command
             description: >-
@@ -200,7 +246,9 @@ configuration:
         description: Auto-delete snapshots older than this (e.g. 72h, 7d; 0 = keep forever)
       cameras:
         name: Cameras
-        description: Camera names to snapshot (one per entry; empty list = all cameras)
+        description: >-
+          Camera names to snapshot (one per entry). Empty list = all
+          cameras, but interval snapshots do not wake a battery camera
 
   record:
     name: Recording
@@ -327,13 +375,21 @@ configuration:
       port:
         name: Port
         description: >-
-          Port for all cameras. Default 8600. A camera with onvif_port in
-          camera.options gets that port of its own too.
+          Port for all cameras. Default 8600.
+      camera_ports:
+        name: Camera Ports
+        description: >-
+          Gives each camera a port of its own too. They start one above
+          Port: 8601 with the default 8600. Turn it on for an NVR that takes
+          only a host and a port. Settings in the WebUI lists the addresses.
+          UniFi Protect takes only one camera from each IP address, also
+          with this on. Default off.
       discovery:
         name: WS-Discovery
         description: >-
           Answer ONVIF discovery on UDP 3702, so NVRs find the cameras.
-          Default on.
+          In UniFi Protect, add the camera by its port, not from the list of
+          found cameras. Default on.
       username:
         name: Username
         description: >-
@@ -418,10 +474,14 @@ configuration:
           the port of a camera that does not answer TUTK discovery on UDP
           32761. `no_webrtc` keeps the camera on TUTK when TUTK fails.
           `gwell_lenses` sets night vision over a Gwell control session.
+          `stacked_lenses` splits a Gwell picture that has two lenses.
           `is_lake` streams over Wyze's Agora service and has priority over
-          the other paths. Not set, `port_sweep`, `no_webrtc`,
-          `gwell_lenses`, `is_lake` and the `lake_` options keep the
-          built-in value. See DEVELOPER.md, "Adding a camera model".
+          the other paths. `is_battery` adds a battery level sensor
+          and leaves the camera asleep until you play it. Not set,
+          `port_sweep`, `no_webrtc`,
+          `gwell_lenses`, `stacked_lenses`, `is_lake`, the `lake_` options and
+          `is_battery` keep the built-in value. See DEVELOPER.md, "Adding a
+          camera model".
         fields:
           model:
             name: Model Code
@@ -459,6 +519,12 @@ configuration:
             description: >-
               Lens count of the camera's Gwell night vision setting, 0 to
               2. 2 for the Cam Pan Duo (GW_DUO), 1 for the OG (GW_GC1)
+          stacked_lenses:
+            name: Lenses in One Picture
+            description: >-
+              2 when the camera sends the pictures of its two lenses one
+              above the other in one picture, else 0. 2 for the Cam Pan Duo
+              (GW_DUO)
           is_lake:
             name: Lake (Agora)
             description: >-
@@ -469,6 +535,11 @@ configuration:
             description: >-
               The camera's own value for its top resolution. Empty is 2k;
               2.5k for the Bulb Cam Pan
+          lake_codec:
+            name: Lake Video Codec
+            description: >-
+              Empty is h265. Try h264 when a Lake camera connects but gives
+              no video
           lake_sealed:
             name: Lake Sealed Commands
             description: >-
@@ -479,6 +550,13 @@ configuration:
             description: >-
               Wake a battery camera before the stream starts. On for the
               Solar Cam Pan
+          is_battery:
+            name: Battery Camera
+            description: >-
+              Show the battery level in Home Assistant, and leave the camera
+              asleep until you play it. On for the Outdoor, Outdoor V2,
+              Battery Cam Pro, Solar Cam Pan, Battery Video Doorbell,
+              Doorbell Pro, Doorbell Duo and ME_BTC
 
   go2rtc:
     name: go2rtc
@@ -512,13 +590,21 @@ configuration:
           example 640; at most 1280), for grid views and NVR substreams. go2rtc
           transcodes it with ffmpeg only while it has a viewer. Empty or
           0 is off.
+      substream_codec:
+        name: Substream Codec
+        description: >-
+          h264 adds a <camera>_sub stream to each camera, H.264 in the full
+          size of the camera. It uses much CPU while watched, so it is
+          better to set it for one camera, in Per-Camera Overrides. Substream
+          Width wins when it is set. Empty or none is off.
       substream:
         name: SD Substream
         description: >-
           Adds a <camera>_sub stream to each TUTK camera from its own SD
           channel (360p), with no transcode. A WebRTC camera gets a copy
           of its main stream, or a 640 transcode when the main stream asks
-          for a profile. Substream Width wins when it is set.
+          for a profile. Substream Width and Substream Codec win when they
+          are set.
       extra_streams:
         name: Extra Streams
         description: >-

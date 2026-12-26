@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -45,6 +46,10 @@ func (f *fakeCloud) RunAction(cam wyzeapi.CameraInfo, action string) error {
 	}
 	f.actions = append(f.actions, cam.Name+":"+action)
 	return nil
+}
+
+func (f *fakeCloud) SetDeviceSetting(cam wyzeapi.CameraInfo, name, value string) error {
+	return f.SetProperty(cam, name, value)
 }
 
 func (f *fakeCloud) propCalls() []string {
@@ -184,6 +189,12 @@ func TestHandleAPICameraAction_Reboot(t *testing.T) {
 	if w.Code != http.StatusBadGateway {
 		t.Errorf("cloud failure: %d, want 502", w.Code)
 	}
+	cloud.fail = fmt.Errorf("devicemgmt restart: %w", wyzeapi.ErrNotSupported)
+	w = httptest.NewRecorder()
+	srv.handleAPICameraAction(w, httptest.NewRequest("POST", "/api/cameras/kitchen/reboot", nil))
+	if w.Code != http.StatusNotImplemented {
+		t.Errorf("no reboot command: %d, want 501", w.Code)
+	}
 	srv.cloud = nil
 	w = httptest.NewRecorder()
 	srv.handleAPICameraAction(w, httptest.NewRequest("POST", "/api/cameras/kitchen/reboot", nil))
@@ -230,6 +241,79 @@ func TestRenderCamera_NoTUTKSettings(t *testing.T) {
 	}
 }
 
+func TestRenderHEVC(t *testing.T) {
+	// A Lake camera sends H.265: its player knows it, and has the substream
+	// for a browser that does not play it.
+	srv, _ := testServer(t)
+	level := 87
+	srv.camMgr.InjectCamera("pan", camera.NewCamera(wyzeapi.CameraInfo{Name: "pan", Model: "ME_WCO3", MAC: "AABBCCDDEEFF", Battery: &level}, "hd", true, false))
+	srv.camMgr.InjectCamera("den", camera.NewCamera(wyzeapi.CameraInfo{Name: "den", Model: "WYZE_CAKP2JFUS", MAC: "AABBCCDDEE01"}, "hd", true, false))
+	page := func(path string, h http.HandlerFunc) string {
+		w := httptest.NewRecorder()
+		h(w, httptest.NewRequest("GET", path, nil))
+		return w.Body.String()
+	}
+	const player, plain = `<video-rtc data-hevc data-h264="/ws?src=pan_sub" src="/ws?src=pan"`, `<video-rtc data-hevc src="/ws?src=pan"`
+	for _, tt := range []struct {
+		codec, external, want string
+	}{
+		{"", "", plain},
+		{"h264", "", player},
+		{"h264", "http://go2rtc:1984", plain},
+	} {
+		srv.cfg.SubstreamCodec, srv.cfg.Go2RTCURL = tt.codec, tt.external
+		for path, h := range map[string]http.HandlerFunc{"/camera/pan": srv.handleCameraPage, "/": srv.handleIndex} {
+			if body := page(path, h); !strings.Contains(body, tt.want) {
+				t.Errorf("codec %q, external %q: %s has no %s", tt.codec, tt.external, path, tt.want)
+			}
+		}
+	}
+	if body := page("/camera/pan", srv.handleCameraPage); !strings.Contains(body, `id="hevc-hint" hidden`) || !strings.Contains(body, "<td>87%</td>") {
+		t.Error("the page has no H.265 hint or no battery level")
+	}
+	if body := page("/camera/den", srv.handleCameraPage); strings.Contains(body, "hevc") || strings.Contains(body, "Battery") {
+		t.Error("H.265 or battery on the page of a V3")
+	}
+}
+
+func TestRenderCamera_DeviceMgmt(t *testing.T) {
+	// Extended does not advertise a Pan v4 siren, even when globally enabled.
+	srv, _ := testServer(t)
+	srv.cloud = &fakeCloud{}
+	cam := camera.NewCamera(wyzeapi.CameraInfo{Name: "pan", Model: "HL_PAN4", MAC: "AABBCCDDEEFF"}, "hd", true, false)
+	srv.camMgr.InjectCamera("pan", cam)
+	for _, siren := range []bool{false, true} {
+		srv.cfg.SirenEnabled = siren
+		w := httptest.NewRecorder()
+		srv.handleCameraPage(w, httptest.NewRequest("GET", "/camera/pan", nil))
+		body := w.Body.String()
+		for want, on := range map[string]bool{
+			`data-property="notifications"`: true,
+			`data-property="spotlight"`:     true,
+			`data-property="siren"`:         false,
+			`data-property="night_vision"`:  true,
+			`data-property="irled"`:         true,
+			`data-property="status_light"`:  true,
+			`data-property="hor_flip"`:      false,
+			`class="reboot-btn`:             true,
+		} {
+			if strings.Contains(body, want) != on {
+				t.Errorf("siren enabled %v: page has %s = %v, want %v", siren, want, !on, on)
+			}
+		}
+	}
+
+	og := camera.NewCamera(wyzeapi.CameraInfo{Name: "og", Model: "GW_GC1", MAC: "AABBCCDDEE01"}, "hd", true, false)
+	srv.camMgr.InjectCamera("og", og)
+	w := httptest.NewRecorder()
+	srv.handleCameraPage(w, httptest.NewRequest("GET", "/camera/og", nil))
+	for _, not := range []string{`data-property="status_light"`, `data-property="irled"`} {
+		if strings.Contains(w.Body.String(), not) {
+			t.Errorf("OG page with no gwell-proxy has %s", not)
+		}
+	}
+}
+
 func TestRenderCamera_Spotlight(t *testing.T) {
 	// The spotlight buttons render for a camera with its own light or a
 	// light accessory, also over WebRTC, and not for the garage
@@ -243,7 +327,9 @@ func TestRenderCamera_Spotlight(t *testing.T) {
 		{wyzeapi.CameraInfo{Name: "bulb", Model: "HL_BC", MAC: "AABBCCDDEE11"}, true},
 		{wyzeapi.CameraInfo{Name: "yard", Model: "HL_CAM3P", MAC: "AABBCCDDEE12", Dongle: "HL_CFL"}, true},
 		{wyzeapi.CameraInfo{Name: "garage", Model: "HL_CAM3P", MAC: "AABBCCDDEE13", Dongle: "HL_CGDC"}, false},
-		{wyzeapi.CameraInfo{Name: "hall", Model: "HL_CAM4", MAC: "AABBCCDDEE14"}, false},
+		{wyzeapi.CameraInfo{Name: "hall", Model: "HL_CAM4", MAC: "AABBCCDDEE14"}, true},
+		{wyzeapi.CameraInfo{Name: "gate", Model: "HL_CAM4", MAC: "AABBCCDDEE15", Dongle: "HL_CGDC"}, true},
+		{wyzeapi.CameraInfo{Name: "den", Model: "HL_PAN3", MAC: "AABBCCDDEE16"}, false},
 	} {
 		cam := camera.NewCamera(tc.info, "hd", true, false)
 		cam.SetState(camera.StateStreaming)
@@ -263,6 +349,8 @@ func (nopGwell) SetNightVision(context.Context, string, int, wyzectl.NightVision
 	return nil
 }
 
+func (nopGwell) SetSetting(context.Context, string, int, string, int) error { return nil }
+
 func TestRenderCamera_GwellNightVision(t *testing.T) {
 	// A Cam Pan Duo streams over WebRTC and takes night vision through
 	// gwell-proxy; flip stays TUTK only.
@@ -276,6 +364,14 @@ func TestRenderCamera_GwellNightVision(t *testing.T) {
 	body := w.Body.String()
 	if !strings.Contains(body, `data-property="night_vision" data-value="on"`) {
 		t.Error("Duo page has no night vision controls")
+	}
+	for _, want := range []string{"night_trigger", "irled", "status_light", "motion_tagging"} {
+		if !strings.Contains(body, `data-property="`+want+`"`) {
+			t.Errorf("Duo page has no %s", want)
+		}
+	}
+	if !strings.Contains(body, `data-control="night_trigger">`) {
+		t.Error("the night trigger is hidden, and nothing reads it to show it")
 	}
 	if strings.Contains(body, `data-property="hor_flip"`) {
 		t.Error("Duo page has flip controls")

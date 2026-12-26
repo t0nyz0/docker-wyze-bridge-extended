@@ -58,15 +58,18 @@ export_opt 'camera.lake_linger'             LAKE_LINGER
 export_opt 'camera.lan_ip_resolve'          LAN_IP_RESOLVE
 export_opt 'camera.lan_ip_sweep'            LAN_IP_SWEEP
 export_opt 'camera.lan_ip_recheck'          LAN_IP_RECHECK
+export_opt 'camera.tutk_remote'             TUTK_REMOTE
 export_opt 'camera.tutk_fallback_threshold' TUTK_FALLBACK_THRESHOLD
 export_opt 'camera.refresh_interval'        REFRESH_INTERVAL
 export_opt 'camera.ha_stream_cameras'       HA_STREAM_CAMERAS
+export_opt 'camera.split_lenses'            SPLIT_LENSES
 
 # ── Per-camera overrides ────────────────────────────────────────────────────
 # camera.options[] gives QUALITY_<NAME>, AUDIO_<NAME>, RECORD_<NAME>,
-# WEBRTC_PROFILE_<NAME>, ONVIF_PORT_<NAME>, RECORD_CMD_<NAME>,
-# SUBSTREAM_WIDTH_<NAME> and SUBSTREAM_<NAME>. NAME
-# is cam_name in upper case, spaces made "_", other characters not in
+# WEBRTC_PROFILE_<NAME>, RTSP_URL_<NAME>, ONVIF_PORT_<NAME>, RECORD_CMD_<NAME>,
+# SUBSTREAM_WIDTH_<NAME>, SUBSTREAM_CODEC_<NAME>, SUBSTREAM_<NAME>,
+# SPLIT_LENSES_<NAME>, PTZ_INVERT_<NAME> and AUTO_WAKE_<NAME>. NAME is
+# cam_name in upper case, spaces made "_", other characters not in
 # [A-Z0-9_] removed so the name is a valid env var. A line break in a
 # value becomes a space: each value must stay on one line.
 cam_overrides=0
@@ -80,9 +83,11 @@ done < <(jq -r '
        | implode) as $name
     | select($name != "")
     | {QUALITY: .quality, AUDIO: .audio, RECORD: .record,
-       WEBRTC_PROFILE: .webrtc_profile, ONVIF_PORT: .onvif_port,
+       WEBRTC_PROFILE: .webrtc_profile, RTSP_URL: .rtsp_url, ONVIF_PORT: .onvif_port,
        RECORD_CMD: .record_cmd, SUBSTREAM_WIDTH: .substream_width,
-       SUBSTREAM: .substream}
+       SUBSTREAM_CODEC: .substream_codec, SUBSTREAM: .substream,
+       SPLIT_LENSES: .split_lenses, PTZ_INVERT: .ptz_invert,
+       AUTO_WAKE: .auto_wake}
     | to_entries[]
     | select(.value != null and .value != "")
     | "\(.key)_\($name)=\(.value | tostring | gsub("\n"; " "))"' "$OPTIONS")
@@ -150,6 +155,7 @@ export_opt 'alerts.keep'     ALERTS_KEEP
 # ── ONVIF ───────────────────────────────────────────────────────────────────
 export_opt 'onvif.enabled'   ONVIF_ENABLED
 export_opt 'onvif.port'      ONVIF_PORT
+export_opt 'onvif.camera_ports' ONVIF_CAMERA_PORTS
 export_opt 'onvif.discovery' ONVIF_DISCOVERY
 export_opt 'onvif.username'  ONVIF_USERNAME
 export_opt 'onvif.password'  ONVIF_PASSWORD
@@ -190,8 +196,10 @@ export_jq MODEL_OVERRIDES ';' '
         (if .port_sweep != null then "port_sweep=\(.port_sweep)" else empty end),
         (if .no_webrtc != null then "no_webrtc=\(.no_webrtc)" else empty end),
         (if .gwell_lenses != null then "gwell_lenses=\(.gwell_lenses)" else empty end),
+        (if .stacked_lenses != null then "stacked_lenses=\(.stacked_lenses)" else empty end),
         (if .lake_resolution then "lake_resolution=\(.lake_resolution)" else empty end),
-        (("is_lake", "lake_sealed", "lake_wakeup") as $f
+        (if .lake_codec then "lake_codec=\(.lake_codec)" else empty end),
+        (("is_lake", "lake_sealed", "lake_wakeup", "is_battery") as $f
          | if .[$f] != null then "\($f)=\(.[$f])" else empty end)
       ] | join(","))'
 if [ -n "${MODEL_OVERRIDES:-}" ]; then
@@ -207,6 +215,7 @@ export_opt 'go2rtc.api_password' GO2RTC_API_PASSWORD
 export_opt 'go2rtc.rtsp_port'    GO2RTC_RTSP_PORT
 export_opt 'go2rtc.webrtc_port'  GO2RTC_WEBRTC_PORT
 export_opt 'go2rtc.substream_width' SUBSTREAM_WIDTH
+export_opt 'go2rtc.substream_codec' SUBSTREAM_CODEC
 export_opt 'go2rtc.substream'       SUBSTREAM
 export_opt 'go2rtc.extra_yaml'   GO2RTC_EXTRA_YAML
 

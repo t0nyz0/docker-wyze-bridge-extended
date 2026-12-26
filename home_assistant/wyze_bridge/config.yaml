@@ -71,15 +71,15 @@ schema:
     email: email?
     password: password?
     api_id: str?
-    api_key: str?
-    totp_key: str?
+    api_key: password?
+    totp_key: password?
   bridge:
     ip: 'match(^($|[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$))?'
     auth: bool?
     username: str?
     password: password?
-    api_token: str?
-    stream_auth: str?
+    api_token: password?
+    stream_auth: password?
     go2rtc_url: url?
     stun_server: str?
   camera:
@@ -92,18 +92,25 @@ schema:
     lan_ip_resolve: bool?
     lan_ip_sweep: bool?
     lan_ip_recheck: 'match(^\d+[smhd]?$)?'
+    tutk_remote: bool?
     tutk_fallback_threshold: int(0,)?
     refresh_interval: 'match(^\d+[smhd]?$)?'
     ha_stream_cameras: bool?
+    split_lenses: bool?
     options:
       - cam_name: str?
         quality: list(hd|sd)?
         audio: bool?
         record: bool?
         webrtc_profile: str?
+        rtsp_url: password?
         onvif_port: port?
         substream_width: int(0,1280)?
+        substream_codec: list(none|h264)?
         substream: bool?
+        split_lenses: bool?
+        ptz_invert: list(yes|no|follow)?
+        auto_wake: bool?
         record_cmd: str?
   snapshot:
     path: str?
@@ -148,6 +155,7 @@ schema:
   onvif:
     enabled: bool?
     port: port?
+    camera_ports: bool?
     discovery: bool?
     username: str?
     password: password?
@@ -173,10 +181,13 @@ schema:
         port_sweep: bool?
         no_webrtc: bool?
         gwell_lenses: int(0,2)?
+        stacked_lenses: int(0,2)?
         is_lake: bool?
         lake_resolution: str?
+        lake_codec: list(h264|h265)?
         lake_sealed: bool?
         lake_wakeup: bool?
+        is_battery: bool?
   go2rtc:
     api_port: port?
     api_username: str?
@@ -184,6 +195,7 @@ schema:
     rtsp_port: port?
     webrtc_port: port?
     substream_width: int(0,1280)?
+    substream_codec: list(none|h264)?
     substream: bool?
     extra_streams:
       - name: str?

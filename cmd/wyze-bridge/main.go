@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/signal"
+	"strconv"
 	"syscall"
 	"time"
 
@@ -24,6 +25,7 @@ import (
 	"github.com/IDisposable/docker-wyze-bridge/internal/lake"
 	"github.com/IDisposable/docker-wyze-bridge/internal/lanresolve"
 	"github.com/IDisposable/docker-wyze-bridge/internal/mqtt"
+	"github.com/IDisposable/docker-wyze-bridge/internal/onvif"
 	"github.com/IDisposable/docker-wyze-bridge/internal/proc"
 	"github.com/IDisposable/docker-wyze-bridge/internal/recording"
 	"github.com/IDisposable/docker-wyze-bridge/internal/safe"
@@ -154,6 +156,11 @@ func main() {
 	}
 	// Saved HD/SD choices too, so the first dial asks for the right size.
 	camMgr.SetSavedQualities(state.Qualities)
+	camMgr.SetSavedOptions(state.CameraOptions)
+	camMgr.SetSavedStopped(state.Stopped)
+	if len(state.Stopped) > 0 {
+		log.Info().Int("count", len(state.Stopped)).Msg("cameras stay stopped until a start command")
+	}
 	// Runtime camera rules (Settings page) apply after the env filters
 	// on every discovery; the "local subnets only" scope needs to know
 	// this host's subnets.
@@ -206,7 +213,22 @@ func main() {
 	)
 
 	camMgr.OnProtocolFallback(func(camName, oldProtocol, newProtocol string, streak int) {
-		if newProtocol == "tutk" {
+		switch {
+		case newProtocol == "rtsp":
+			issueReg.Resolve("camera/rtsp/" + camName)
+			return
+		case oldProtocol == "rtsp":
+			issueReg.Report(issues.Issue{
+				ID:       "camera/rtsp/" + camName,
+				Severity: issues.SeverityWarn,
+				Scope:    "camera",
+				Camera:   camName,
+				Message:  fmt.Sprintf("The camera's RTSP server does not work; using %s", newProtocol),
+				Detail:   "Check that RTSP is on in the camera's Advanced Settings, and that RTSP_URL_<CAM> has the same address, user name and password. Then press Reconnect on the camera page.",
+			})
+			return
+		}
+		if newProtocol != "webrtc" {
 			issueReg.Resolve("camera/fallback/" + camName)
 			return
 		}
@@ -216,22 +238,24 @@ func main() {
 			Scope:    "camera",
 			Camera:   camName,
 			Message:  fmt.Sprintf("Auto-promoted %s → %s after %d consecutive failures", oldProtocol, newProtocol, streak),
-			Detail:   "Wyze's newer firmware disables TUTK on some models (notably HL_CAM4); the WebRTC path via mars-webcsrv still works. If WebRTC also fails to deliver video, the camera automatically demotes back to TUTK. Set TUTK_FALLBACK_THRESHOLD=0 to disable the auto-promotion.",
+			Detail:   "Wyze's newer firmware disables TUTK on some models (notably HL_CAM4), and a Gwell camera needs a direct LAN path to the bridge. The WebRTC path via mars-webcsrv can still work. If WebRTC also fails to deliver video, the camera goes back to its own protocol. Set TUTK_FALLBACK_THRESHOLD=0 to disable the auto-promotion.",
 		})
 	})
 
 	webuiLog := log.With().Str("c", "webui").Logger()
+	lakeRemote := lake.NewRemote(apiClient.GetWaypoints)
 	webServer := webui.NewServer(webui.Options{
-		Config:    cfg,
-		CameraMgr: camMgr,
-		Version:   Version,
-		Log:       webuiLog,
-		RootCtx:   ctx,
-		Issues:    issueReg,
-		Mars:      apiClient,
-		KVS:       kvsAdapter{api: apiClient},
-		Lake:      apiClient,
-		Cloud:     apiClient,
+		LakeRemote: lakeRemote,
+		Config:     cfg,
+		CameraMgr:  camMgr,
+		Version:    Version,
+		Log:        webuiLog,
+		RootCtx:    ctx,
+		Issues:     issueReg,
+		Mars:       apiClient,
+		KVS:        kvsAdapter{api: apiClient},
+		Lake:       apiClient,
+		Cloud:      apiClient,
 		AuthPhoneID: func() string {
 			if a := apiClient.Auth(); a != nil {
 				return a.PhoneID
@@ -306,9 +330,17 @@ func main() {
 		webServer.AddSidecar(webui.Sidecar{Name: "gwell_proxy", Label: "gwell-proxy", Restart: gwellProxy.Restart})
 	}
 
-	mqttClient := setupMQTT(ctx, cfg, camMgr, apiClient, go2rtcAPI, go2rtcMgr, gwellProxy, webServer.LakeRemote())
+	mqttClient := setupMQTT(ctx, cfg, camMgr, apiClient, go2rtcAPI, go2rtcMgr, gwellProxy, lakeRemote)
 	webhookClient := setupWebhooks(cfg)
-	setupONVIF(ctx, cfg, camMgr, go2rtcAPI)
+	if srv := setupONVIF(ctx, cfg, state, apiClient, camMgr, go2rtcAPI, lakeRemote); srv != nil {
+		// The add-on is on the host network, so it knows its LAN address.
+		host := cfg.BridgeIP
+		if cfg.HAAddon {
+			host = onvif.LANHost(host)
+		}
+		user, _ := onvifCreds(cfg)
+		webServer.SetONVIF(webui.ONVIF{Host: host, User: user, Devices: srv.Devices, SetPort: srv.SetPort})
+	}
 
 	// A property set from the WebUI (flip, night vision) is mirrored to
 	// the MQTT state topic so HA's switches don't show the old value.
@@ -396,7 +428,7 @@ func main() {
 	if mqttClient != nil {
 		startedAt := time.Now()
 		go safe.Loop(ctx, "mqtt param poller", func(ctx context.Context) { mqttClient.RunParamPoller(ctx, 0) })
-		go safe.Loop(ctx, "mqtt cloud poller", func(ctx context.Context) { mqttClient.RunCloudPoller(ctx, 0) })
+		go safe.Loop(ctx, "mqtt cloud poller", mqttClient.RunCloudPoller)
 		go safe.Loop(ctx, "mqtt metrics", func(ctx context.Context) {
 			mqttClient.RunMetricsPublisher(ctx, 30*time.Second,
 				func() int { return int(time.Since(startedAt).Seconds()) },
@@ -451,6 +483,7 @@ func initLogging(cfg *config.Config) {
 	}
 	zerolog.SetGlobalLevel(cfg.LogLevel)
 
+	wyzeapi.TUTKRemote.Store(cfg.TUTKRemote)
 	if cfg.ForceIOTCDetail {
 		zerolog.SetGlobalLevel(zerolog.TraceLevel)
 		wyzeapi.VerboseStreams = true
@@ -537,7 +570,7 @@ func (h *gwellProxyHandle) Stop(ctx context.Context) error {
 	}
 }
 
-func setupMQTT(ctx context.Context, cfg *config.Config, camMgr *camera.Manager, apiClient *wyzeapi.Client, go2rtcAPI *go2rtcmgr.APIClient, go2rtcMgr *go2rtcmgr.Manager, gwellProxy *gwellProxyHandle, remote *lake.Remote) *mqtt.Client {
+func setupMQTT(ctx context.Context, cfg *config.Config, camMgr *camera.Manager, apiClient *wyzeapi.Client, go2rtcAPI *go2rtcmgr.APIClient, go2rtcMgr *go2rtcmgr.Manager, gwellProxy *gwellProxyHandle, lakeRemote *lake.Remote) *mqtt.Client {
 	if !cfg.MQTTEnabled {
 		return nil
 	}
@@ -568,10 +601,14 @@ func setupMQTT(ctx context.Context, cfg *config.Config, camMgr *camera.Manager, 
 	}
 	ctl := wyzectl.NewClient(ctlBase, mqttLog)
 	ctl.SetBasicAuth(go2rtcAPI.BasicAuthCreds())
+	ctl.SetStreams(camMgr.ControlStream)
+	ctl.SetInvert(camMgr.PTZInvert)
 	mqttClient.SetCameraControl(ctl, cfg.SirenEnabled)
-	mqttClient.SetLakeControl(remote)
+	mqttClient.SetLakeControl(lakeRemote)
 	if cfg.GwellEnabled {
-		mqttClient.SetGwellControl(gwellctl.New(cfg.GwellProxyPort()))
+		gwellCtl := gwellctl.New(cfg.GwellProxyPort())
+		mqttClient.SetGwellControl(gwellCtl)
+		camMgr.SetGwellReconnect(gwellCtl.Reconnect)
 	}
 	camMgr.OnPowerChange(func(cam *camera.Camera, power string) {
 		if mqttClient.IsConnected() {
@@ -624,7 +661,7 @@ func wireCameraStateChanges(ctx context.Context, cfg *config.Config, camMgr *cam
 		safe.Go(safe.Name{"state mqtt", name}, func() { publishStateMQTT(mqttClient, cam) })
 		safe.Go(safe.Name{"state webhook", name}, func() { sendStateWebhook(ctx, webhookClient, name, snap, newState) })
 		safe.Go("state save", func() { persistState(state, apiClient, cfg.StateDir) })
-		safe.Go(safe.Name{"ha stream camera", name}, func() { ensureHAStreamCamera(ctx, streamCams, cam, newState) })
+		safe.Go(safe.Name{"ha stream camera", name}, func() { ensureHAStreamCamera(ctx, streamCams, camMgr, cam, newState) })
 	})
 
 	// Ignore-list edits persist immediately; a crash between the click
@@ -645,6 +682,31 @@ func wireCameraStateChanges(ctx context.Context, cfg *config.Config, camMgr *cam
 		if mqttClient != nil {
 			mqttClient.PublishProperty(cam.Name(), "quality", quality)
 		}
+	})
+	camMgr.OnOptionChange(func(cam *camera.Camera, option string, saved map[string]map[string]string) {
+		state.SetCameraOptions(saved)
+		persistState(state, apiClient, cfg.StateDir)
+		switch option {
+		case config.OptAudio:
+			if mqttClient != nil {
+				mqttClient.PublishProperty(cam.Name(), "audio", strconv.FormatBool(cam.GetAudioOn()))
+			}
+		case config.OptRecord:
+			if recMgr.IsEnabled(cam.Name()) {
+				autoToggleRecording(ctx, recMgr, webServer, cam.Name(), cam.GetState())
+			} else {
+				recMgr.Stop(cam.Name())
+			}
+		case config.OptSplitLenses:
+			if mqttClient != nil && mqttClient.IsConnected() {
+				safe.Go("mqtt discovery", func() { mqttClient.PublishDiscovery(cam) })
+			}
+			safe.Go(safe.Name{"ha stream camera", cam.Name()}, func() { ensureHAStreamCamera(ctx, streamCams, camMgr, cam, cam.GetState()) })
+		}
+	})
+	camMgr.OnStoppedChange(func(macs []string) {
+		state.SetStopped(macs)
+		persistState(state, apiClient, cfg.StateDir)
 	})
 	camMgr.OnRulesChange(func(r wyzeapi.CameraRules) {
 		state.SetRules(r)
@@ -692,6 +754,11 @@ func wireCameraStateChanges(ctx context.Context, cfg *config.Config, camMgr *cam
 		pushVideo(cam)
 		if mqttClient != nil {
 			safe.Go("mqtt health", func() { mqttClient.PublishCameraHealth(cam) })
+		}
+		// The dashboard shows this picture when it does not play the
+		// camera. The camera is awake now, so it costs little.
+		if cur == camera.VideoLive && !camMgr.AutoWake(cam) {
+			webServer.RefreshSnapshot(cam.Name())
 		}
 		if cur != camera.VideoNoVideo && old != camera.VideoNoVideo {
 			return // live ↔ idle is routine
@@ -837,10 +904,13 @@ func persistState(state *wyzeapi.StateFile, apiClient *wyzeapi.Client, stateDir 
 }
 
 func wireSnapshotHandlers(webServer *webui.Server, snapMgr *snapshot.Manager, mqttClient *mqtt.Client) {
-	if mqttClient != nil {
-		snapMgr.OnCapture(func(camName string, jpeg []byte) {
+	snapMgr.OnCapture(func(camName string, jpeg []byte) {
+		webServer.KeepSnapshot(camName, jpeg)
+		if mqttClient != nil {
 			mqttClient.PublishThumbnail(camName, jpeg)
-		})
+		}
+	})
+	if mqttClient != nil {
 		mqttClient.OnSnapshotRequest(func(ctx context.Context, camName string) {
 			snapMgr.CaptureOne(ctx, camName)
 		})
@@ -982,8 +1052,8 @@ func setupGo2RTC(ctx context.Context, cfg *config.Config, camMgr *camera.Manager
 		if cfg.StreamAuth != "" {
 			log.Warn().Msg("STREAM_AUTH is ignored in external go2rtc mode — configure auth in the remote go2rtc yaml")
 		}
-		if len(cfg.SubstreamWidths()) > 0 {
-			log.Warn().Msg("SUBSTREAM_WIDTH is ignored in external go2rtc mode: the remote go2rtc has no substream preset")
+		if len(cfg.SubstreamWidths()) > 0 || cfg.FullSubstreams() {
+			log.Warn().Msg("SUBSTREAM_WIDTH and SUBSTREAM_CODEC are ignored in external go2rtc mode: the remote go2rtc has no substream preset")
 		}
 		cfg.DisableSubstreams()
 
@@ -1028,6 +1098,9 @@ func setupGo2RTC(ctx context.Context, cfg *config.Config, camMgr *camera.Manager
 	configBuilder.SetWebRTCPort(cfg.Go2RTCWebRTCPort)
 	configBuilder.SetAPIAuth(cfg.Go2RTCAPIUsername, cfg.Go2RTCAPIPassword)
 	configBuilder.SetSubstreamWidths(cfg.PresetWidths())
+	// All presets: a user can turn on these streams while go2rtc runs.
+	configBuilder.SetFullSubstream(true)
+	configBuilder.SetLensPresets(true)
 
 	if cfg.StreamAuth != "" {
 		entries := go2rtcmgr.ParseStreamAuth(cfg.StreamAuth)

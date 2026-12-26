@@ -1,9 +1,12 @@
 package webui
 
 import (
+	"cmp"
 	"fmt"
 	"html/template"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -41,12 +44,13 @@ func (s *Server) displayHost(r *http.Request) string {
 // renderIndex renders the camera grid page.
 func (s *Server) renderIndex(w http.ResponseWriter, r *http.Request) {
 	layout := s.Layout()
-	cameras := orderCameras(s.camMgr.Cameras(), layout.Order)
 	bridgeIP := s.displayHost(r)
 	basePath := ingressBasePath(r)
 
 	type camData struct {
 		Name        string
+		Tile        string // layout key: the stream of the picture
+		Lens        int    // the tile shows one lens; 0 is the full picture
 		Nickname    string
 		Model       string
 		ModelName   string
@@ -64,18 +68,26 @@ func (s *Server) renderIndex(w http.ResponseWriter, r *http.Request) {
 		HLSURL      string
 		WebRTCURL   string
 		SnapshotURL string
+		Manual      bool // play only when the user asks for it
 		Go2RTCURL   string
+		HEVC        bool   // the stream is H.265, which not all browsers play
+		H264URL     string // the substream's Go2RTCURL for such a browser, or empty
 	}
 
 	var cams []camData
 	liveCount, noVideoCount := 0, 0
-	for _, cam := range cameras {
+	for _, t := range s.tiles(layout.Order) {
+		cam := t.cam
 		name := cam.Name()
 		recording := false
 		if s.recMgr != nil {
 			recording = s.recMgr.IsRecording(name)
 		}
 		snap := cam.Snapshot()
+		nickname := snap.Info.Nickname
+		if t.lens.Number > 0 {
+			nickname = t.lens.Nickname
+		}
 		switch snap.Video {
 		case camera.VideoLive:
 			liveCount++
@@ -84,7 +96,9 @@ func (s *Server) renderIndex(w http.ResponseWriter, r *http.Request) {
 		}
 		cams = append(cams, camData{
 			Name:       name,
-			Nickname:   snap.Info.Nickname,
+			Tile:       t.key,
+			Lens:       t.lens.Number,
+			Nickname:   nickname,
 			Model:      snap.Info.Model,
 			ModelName:  snap.Info.ModelName(),
 			State:      snap.State.String(),
@@ -93,18 +107,23 @@ func (s *Server) renderIndex(w http.ResponseWriter, r *http.Request) {
 			VideoTitle: videoTitle(snap),
 			LanAbsent:  snap.LanAbsent && snap.Video != camera.VideoLive,
 			LanMisses:  snap.LanMisses,
-			Rotation:   layout.Rotation[name],
+			Rotation:   layout.Rotation[t.key],
 			Quality:    snap.Quality,
 			IP:         snap.Info.LanIP,
 			Recording:  recording,
-			RTSPURL:    template.URL(fmt.Sprintf("rtsp://%s:%d/%s", bridgeIP, s.cfg.Go2RTCRTSPPort, name)),
+			RTSPURL:    template.URL(fmt.Sprintf("rtsp://%s:%d/%s", bridgeIP, s.cfg.Go2RTCRTSPPort, t.key)),
 			// Absolute URL through our bridge so it's usable when copied into
 			// an external HLS player. Relative paths work in-browser too but
 			// break when pasted elsewhere.
-			HLSURL:      fmt.Sprintf("http://%s:%d/hls/%s.m3u8", bridgeIP, s.cfg.BridgePort, name),
-			WebRTCURL:   fmt.Sprintf("http://%s:%d/api/webrtc?src=%s", bridgeIP, s.cfg.Go2RTCAPIPort, name),
+			HLSURL:    fmt.Sprintf("http://%s:%d/hls/%s.m3u8", bridgeIP, s.cfg.BridgePort, t.key),
+			WebRTCURL: fmt.Sprintf("http://%s:%d/api/webrtc?src=%s", bridgeIP, s.cfg.Go2RTCAPIPort, t.key),
+			// The tile of a lens plays the camera's stream and shows a part
+			// of it, so the dashboard needs no transcode.
 			SnapshotURL: fmt.Sprintf("%s/api/snapshot/%s", basePath, name),
+			Manual:      !s.camMgr.AutoWake(cam),
 			Go2RTCURL:   fmt.Sprintf("%s/ws?src=%s", basePath, name),
+			HEVC:        snap.Info.SendsHEVC(),
+			H264URL:     s.h264URL(snap.Info, name, basePath),
 		})
 	}
 
@@ -155,6 +174,29 @@ func (s *Server) renderIndex(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// h264URL is the player URL of an H.264 substream of a camera whose own
+// stream is H.265 (Lake), or empty. In external go2rtc mode that substream is
+// a copy, so it is H.265 too.
+func (s *Server) h264URL(info wyzeapi.CameraInfo, name, basePath string) string {
+	if !info.SendsHEVC() || s.cfg.Go2RTCURL != "" || !s.camMgr.HasSubstream(name) {
+		return ""
+	}
+	return fmt.Sprintf("%s/ws?src=%s%s", basePath, name, go2rtcmgr.SubstreamSuffix)
+}
+
+// batteryLabel is the battery level for the camera page, or empty for a
+// camera with no battery.
+func batteryLabel(info wyzeapi.CameraInfo) string {
+	switch {
+	case !info.HasBattery():
+		return ""
+	case info.Battery == nil:
+		return "not reported"
+	default:
+		return fmt.Sprintf("%d%%", *info.Battery)
+	}
+}
+
 // renderCamera renders the single camera detail page.
 func (s *Server) renderCamera(w http.ResponseWriter, r *http.Request, cam *camera.Camera) {
 	bridgeIP := s.displayHost(r)
@@ -166,6 +208,16 @@ func (s *Server) renderCamera(w http.ResponseWriter, r *http.Request, cam *camer
 	}
 	snap := cam.Snapshot()
 	cloudIP, _ := cam.LanIPs()
+	paths := s.settingPaths(cam, snap)
+	lenses := s.camMgr.Lenses(cam)
+	lens, rotation := 0, s.rotationFor(name)
+	var lensURLs []template.URL
+	for _, l := range lenses {
+		lensURLs = append(lensURLs, template.URL(fmt.Sprintf("rtsp://%s:%d/%s", bridgeIP, s.cfg.Go2RTCRTSPPort, l.Stream)))
+		if r.URL.Query().Get("lens") == strconv.Itoa(l.Number) {
+			lens, rotation = l.Number, s.rotationFor(l.Stream)
+		}
+	}
 	data := map[string]any{
 		"Version":    s.version,
 		"BasePath":   basePath,
@@ -177,7 +229,10 @@ func (s *Server) renderCamera(w http.ResponseWriter, r *http.Request, cam *camer
 		"StateClass": stateClass(snap),
 		"Video":      snap.Video.String(),
 		"VideoTitle": videoTitle(snap),
-		"Rotation":   s.rotationFor(name),
+		"Rotation":   rotation,
+		"Lenses":     lenses,
+		"Lens":       lens,
+		"LensURLs":   lensURLs,
 		"LastVideo":  formatWhen(snap.LastVideo),
 		"LastError":  formatError(snap),
 		"Quality":    snap.Quality,
@@ -189,37 +244,30 @@ func (s *Server) renderCamera(w http.ResponseWriter, r *http.Request, cam *camer
 		"RTSPURL":    template.URL(fmt.Sprintf("rtsp://%s:%d/%s", bridgeIP, s.cfg.Go2RTCRTSPPort, name)),
 		"HLSURL":     fmt.Sprintf("http://%s:%d/hls/%s.m3u8", bridgeIP, s.cfg.BridgePort, name),
 		"RTSPSubURL": rtspSubURL(s.camMgr.HasSubstream(name), bridgeIP, s.cfg.Go2RTCRTSPPort, name),
+		"ONVIFURLs":  s.onvifURLs(bridgeIP, cam),
 		"Go2RTCURL":  fmt.Sprintf("%s/ws?src=%s", basePath, name),
+		"HEVC":       snap.Info.SendsHEVC(),
+		"H264URL":    s.h264URL(snap.Info, name, basePath),
+		"Battery":    batteryLabel(snap.Info),
 		"BridgeIP":   bridgeIP,
 		// Network box: how the LAN resolver found (or didn't find) the
 		// camera. Only TUTK cameras are dialed on the LAN; the others
 		// stream through Wyze's servers or the gwell sidecar.
-		"LanDialed":   lanDialedProtocol(protocolFor(snap.Info, snap.ForceWebRTC)),
+		"LanDialed":   lanDialedProtocol(protocolOf(snap)),
 		"CloudIP":     cloudIP,
 		"LanSource":   LanSourceLabel(snap.LanSource),
 		"LanVerified": formatWhen(snap.LanVerifiedAt),
 		"LanMisses":   snap.LanMisses,
 		"LanResolver": s.lanResolverLabel(),
 		"PinnedIP":    snap.PinnedIP,
-		// PTZ and voice messages use the TUTK control channel and
-		// backchannel, so they render only while the camera streams over
-		// TUTK. Voice also needs the embedded go2rtc.
-		"PTZ":   snap.Info.IsPanCam() && protocolFor(snap.Info, snap.ForceWebRTC) == "tutk",
+		// Voice messages use the TUTK backchannel of the embedded go2rtc.
 		"Speak": protocolFor(snap.Info, snap.ForceWebRTC) == "tutk" && s.cfg.Go2RTCURL == "",
-		// Flip and night vision are TUTK commands; no cloud command exists.
-		// Night vision also goes over Gwell for a camera that takes it.
+		// Home, pan cruise and photo are TUTK commands only.
 		"TUTKSettings": protocolFor(snap.Info, snap.ForceWebRTC) == "tutk",
-		"NightVision": protocolFor(snap.Info, snap.ForceWebRTC) == "tutk" ||
-			(s.gwell != nil && snap.Info.GwellLenses() > 0),
-		"Spotlight": snap.Info.HasLight(),
-		// The same rules as the MQTT discovery entities. Motion detection
-		// has a local and a cloud command; notifications and power are
-		// cloud only (no notifications on devicemgmt models).
-		"MotionDetection": protocolFor(snap.Info, snap.ForceWebRTC) == "tutk" || s.cloud != nil,
-		"Notifications":   s.cloud != nil && !snap.Info.UsesDeviceMgmt(),
-		"Power":           s.cloud != nil,
-		"PowerState":      snap.Info.Power,
-		"Siren":           (protocolFor(snap.Info, snap.ForceWebRTC) == "tutk" || snap.Info.IsBulbCamPan()) && s.cfg.SirenEnabled,
+		"Readback":     paths.TUTK || s.gwellSettings(snap.Info) != nil || s.cloudSettings(snap.Info) != nil,
+		"Tabs":         append(s.settingsTabs(snap, paths), settingsTab{Name: "Bridge", Bridge: s.bridgeOptions(cam, snap)}),
+		"Power":        s.cloud != nil,
+		"PowerState":   snap.Info.Power,
 	}
 
 	tmpl, err := template.New("camera").Funcs(templateFuncs).Parse(cameraHTML)
@@ -281,7 +329,103 @@ func videoTitle(snap camera.Snapshot) string {
 	}
 }
 
-// formatWhen renders a timestamp as a short relative age, or "never".
+// ONVIF is what the WebUI needs from the ONVIF server.
+type ONVIF struct {
+	Host string // address of the devices; empty is the bridge's
+	User string // ONVIF user; empty is no login
+	// Devices has "<port><path>" of the device service by stream name.
+	Devices func() map[string]string
+	// SetPort gives a device another port; 0 is automatic.
+	SetPort func(device string, port int) error
+}
+
+// SetONVIF attaches the ONVIF server.
+func (s *Server) SetONVIF(o ONVIF) { s.onvif.Store(&o) }
+
+// onvifURL is the device service of one ONVIF device.
+type onvifURL struct {
+	Device  string // stream name
+	URL     string
+	Part    string // "substream", "lens 1", or empty for the camera's own
+	OwnPort bool   // the port is enough to find it
+}
+
+// onvifURLs lists the ONVIF devices of a camera: its own, one for each lens
+// and its substream's.
+func (s *Server) onvifURLs(bridgeHost string, cam *camera.Camera) []onvifURL {
+	info := s.onvif.Load()
+	if info == nil {
+		return nil
+	}
+	host := cmp.Or(info.Host, bridgeHost)
+	byName := info.Devices()
+	var urls []onvifURL
+	add := func(device, part string) {
+		if d, ok := byName[device]; ok {
+			urls = append(urls, onvifURL{
+				Device:  device,
+				URL:     "http://" + host + ":" + d,
+				Part:    part,
+				OwnPort: strings.HasSuffix(d, "/onvif/device_service"),
+			})
+		}
+	}
+	add(cam.Name(), "")
+	for _, l := range s.camMgr.Lenses(cam) {
+		add(l.Stream, strings.TrimSpace(l.Suffix))
+	}
+	add(cam.Name()+go2rtcmgr.SubstreamSuffix, "substream")
+	return urls
+}
+
+// onvifRow is one ONVIF device on the Settings page. HostPort is empty for a
+// device that has no port of its own.
+type onvifRow struct {
+	Device   string
+	Camera   string
+	Port     string
+	Fixed    bool         // the configuration sets the port
+	HostPort template.URL // marked safe: a host with a port looks like a URL scheme
+	URL      string
+}
+
+// onvifCard is the ONVIF part of the Settings page.
+type onvifCard struct {
+	User  string
+	Ports bool // the ports can be changed here
+	Rows  []onvifRow
+}
+
+// onvifCard lists the ONVIF devices in the order of the cameras. It is nil
+// with ONVIF off.
+func (s *Server) onvifCard(bridgeHost string) *onvifCard {
+	info := s.onvif.Load()
+	if info == nil {
+		return nil
+	}
+	var rows []onvifRow
+	for _, cam := range s.camMgr.Cameras() {
+		nick := cmp.Or(cam.GetInfo().Nickname, cam.Name())
+		for _, u := range s.onvifURLs(bridgeHost, cam) {
+			row := onvifRow{Device: u.Device, Camera: nick, URL: u.URL}
+			fixed, isFixed := s.cfg.CamONVIFPort(u.Device)
+			row.Fixed = isFixed
+			if u.Part != "" {
+				row.Camera += " (" + u.Part + ")"
+			}
+			if u.OwnPort {
+				hostPort, _, _ := strings.Cut(strings.TrimPrefix(u.URL, "http://"), "/")
+				row.HostPort = template.URL(hostPort)
+				_, row.Port, _ = net.SplitHostPort(hostPort)
+				// The server ignores a port that it can't use.
+				row.Fixed = row.Port == strconv.Itoa(fixed)
+			}
+			rows = append(rows, row)
+		}
+	}
+	return &onvifCard{User: info.User, Ports: s.cfg.ONVIFCameraPorts, Rows: rows}
+}
+
 // rtspSubURL is the substream URL, or "" when there is none.
 func rtspSubURL(has bool, host string, port int, name string) template.URL {
 	if !has {
@@ -290,6 +434,7 @@ func rtspSubURL(has bool, host string, port int, name string) template.URL {
 	return template.URL(fmt.Sprintf("rtsp://%s:%d/%s%s", host, port, name, go2rtcmgr.SubstreamSuffix))
 }
 
+// formatWhen renders a timestamp as a short relative age, or "never".
 func formatWhen(t time.Time) string {
 	if t.IsZero() {
 		return "never"
@@ -409,21 +554,26 @@ const indexHTML = `<!DOCTYPE html>
     <main>
         <div class="camera-grid {{if .Locked}}locked{{else}}arranging{{end}}" id="camera-grid">
         {{range .Cameras}}
-            <div class="camera-card" data-cam="{{.Name}}" data-state="{{.State}}" data-search="{{.Nickname}} {{.ModelName}} {{.Model}} {{.IP}}">
+            <div class="camera-card" data-cam="{{.Name}}" data-tile="{{.Tile}}"{{if .Manual}} data-manual="1"{{end}} data-state="{{.State}}" data-search="{{.Nickname}} {{.ModelName}} {{.Model}} {{.IP}}">
                 <span class="drag-handle" title="Drag to reorder" aria-label="Drag to reorder">⠿</span>
                 <button type="button" class="rotate-btn" data-cam="{{.Name}}" title="Rotate the picture a quarter turn (this page only)" aria-label="Rotate picture">⟳</button>
                 <div class="camera-preview" data-rot="{{.Rotation}}">
-                    {{if eq .State "streaming"}}
-                    <video-rtc src="{{.Go2RTCURL}}" data-poster="{{.SnapshotURL}}" mode="mse" buffer="2.5" muted></video-rtc>
+                    {{if .Lens}}<div class="lens" data-lens="{{.Lens}}">{{end}}
+                    {{if and (eq .State "streaming") (not .Manual)}}
+                    <video-rtc{{if .HEVC}} data-hevc{{end}}{{with .H264URL}} data-h264="{{.}}"{{end}} src="{{.Go2RTCURL}}" data-poster="{{.SnapshotURL}}" mode="mse" buffer="2.5" muted></video-rtc>
                     {{else}}
-                    <img src="{{.SnapshotURL}}" alt="{{.Nickname}}" loading="lazy"
+                    <img src="{{.SnapshotURL}}{{if .Manual}}?cached=1{{end}}" alt="{{.Nickname}}" loading="lazy"
                          onerror="this.style.display='none'">
+                    <template class="player"><video-rtc{{if .HEVC}} data-hevc{{end}}{{with .H264URL}} data-h264="{{.}}"{{end}} src="{{.Go2RTCURL}}" data-poster="{{.SnapshotURL}}" mode="mse" buffer="2.5" muted></video-rtc></template>
                     {{end}}
+                    {{if .Lens}}</div>{{end}}
                     <span class="state-badge {{.StateClass}}" data-cam="{{.Name}}" title="{{.VideoTitle}}">{{.State}}</span>
                     <span class="video-badge {{.Video}}" data-cam="{{.Name}}" title="{{.VideoTitle}}">{{videoLabel .Video}}</span>
-                    <a class="camera-preview-overlay" href="{{$.BasePath}}/camera/{{.Name}}" aria-label="{{.Nickname}} details"></a>
+                    <a class="camera-preview-overlay" href="{{$.BasePath}}/camera/{{.Name}}{{if .Lens}}?lens={{.Lens}}{{end}}" aria-label="{{.Nickname}} details"></a>
+                    {{if .Manual}}<button type="button" class="play-btn" title="Wake the camera and play its video" aria-label="Play {{.Nickname}}">▶ Play</button>{{end}}
+                    <button type="button" class="reconnect-btn" data-cam="{{.Name}}" title="Connect to the camera now, without the retry wait">Reconnect</button>
                 </div>
-                <a href="{{$.BasePath}}/camera/{{.Name}}" class="camera-info">
+                <a href="{{$.BasePath}}/camera/{{.Name}}{{if .Lens}}?lens={{.Lens}}{{end}}" class="camera-info">
                     <h3>{{.Nickname}}</h3>
                     <p>{{.ModelName}} &middot; {{.Quality}}{{if .IP}} &middot; <span class="cam-ip">{{.IP}}</span>{{end}}</p>
                 </a>
@@ -504,47 +654,52 @@ const cameraHTML = `<!DOCTYPE html>
         </nav>
     </header>
     <main class="camera-detail">
-        <div class="player-container" data-rot="{{.Rotation}}">
-            <video-rtc src="{{.Go2RTCURL}}"></video-rtc>
-        </div>
-        <div class="camera-meta">
-            {{if .PTZ}}
-            <div class="ptz" data-cam="{{.Name}}">
-                <h3>Pan / Tilt <small class="ptz-pos" aria-live="polite"></small></h3>
-                <div class="ptz-pad">
-                    <button type="button" class="ptz-btn ptz-up" data-dir="up" title="Tilt up (hold)" aria-label="Tilt up">&#9650;</button>
-                    <button type="button" class="ptz-btn ptz-left" data-dir="left" title="Pan left (hold)" aria-label="Pan left">&#9664;</button>
-                    <button type="button" class="ptz-btn ptz-home" data-ptz-home title="Recalibrate and return home (~20s)" aria-label="Home">&#8962;</button>
-                    <button type="button" class="ptz-btn ptz-right" data-dir="right" title="Pan right (hold)" aria-label="Pan right">&#9654;</button>
-                    <button type="button" class="ptz-btn ptz-down" data-dir="down" title="Tilt down (hold)" aria-label="Tilt down">&#9660;</button>
-                </div>
-                <label class="ptz-speed">Speed <input type="range" min="1" max="9" value="5"></label>
-                <p class="ptz-hint">Tap to step 15&deg;; hold to move continuously. Arrow keys work too.</p>
-                <div class="actions pan-controls">
-                    <span class="control-label">Pan cruise</span>
-                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="ptz" data-body='{"action":"cruise","on":true}' data-property="pan_cruise" data-value="on">On</button>
-                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="ptz" data-body='{"action":"cruise","on":false}' data-property="pan_cruise" data-value="off">Off</button>
-                    <span class="control-label">Motion tracking</span>
-                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="ptz" data-body='{"action":"tracking","on":true}' data-property="motion_tracking" data-value="on">On</button>
-                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="ptz" data-body='{"action":"tracking","on":false}' data-property="motion_tracking" data-value="off">Off</button>
-                    <span class="control-label">Cruise point</span>
-                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="ptz" data-body='{"action":"point","point":1}' title="Go to the cruise point stored in the Wyze app">1</button>
-                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="ptz" data-body='{"action":"point","point":2}'>2</button>
-                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="ptz" data-body='{"action":"point","point":3}'>3</button>
-                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="ptz" data-body='{"action":"point","point":4}'>4</button>
-                </div>
+        <div class="camera-stage">
+            <div class="player-container" data-rot="{{.Rotation}}">
+                {{if .Lens}}<div class="lens" data-lens="{{.Lens}}">{{end}}
+                <video-rtc{{if .HEVC}} data-hevc{{end}}{{with .H264URL}} data-h264="{{.}}"{{end}} src="{{.Go2RTCURL}}"></video-rtc>
+                {{if .Lens}}</div>{{end}}
             </div>
+            <div class="actions camera-toolbar">
+                {{if .Lenses}}
+                <span class="button-group" role="group" aria-label="Lens">
+                    <button type="button"{{if not .Lens}} class="active"{{end}} onclick="location.href='{{.BasePath}}/camera/{{.Name}}'">Both lenses</button>
+                    {{range .Lenses}}<button type="button"{{if eq .Number $.Lens}} class="active"{{end}} onclick="location.href='{{$.BasePath}}/camera/{{$.Name}}?lens={{.Number}}'">Lens {{.Number}}</button>
+                    {{end}}
+                </span>
+                {{end}}
+                <button type="button" class="drawer-btn" id="drawer-btn" aria-expanded="false" aria-controls="camera-settings" title="Settings on the camera itself">⚙ Camera settings</button>
+                <button type="button" class="snap-btn" data-cam="{{.Name}}" title="Take snapshot (saves to SNAPSHOT_PATH)">📷 Snapshot</button>
+                <button type="button" class="record-btn {{if .Recording}}on{{end}}" data-cam="{{.Name}}" data-recording="{{.Recording}}">{{if .Recording}}⏹ Stop Recording{{else}}⏺ Start Recording{{end}}</button>
+                <span class="button-group" role="group" aria-label="Video quality">
+                    <button onclick="setQuality('{{.Name}}', 'hd')">HD</button>
+                    <button onclick="setQuality('{{.Name}}', 'sd')">SD</button>
+                </span>
+                <span class="button-group" role="group" aria-label="Audio">
+                    <button type="button" class="act-btn{{if .Audio}} active{{end}}" data-cam="{{.Name}}" data-action="audio" data-body='{"enabled":true}' data-property="audio" data-value="on">Audio on</button>
+                    <button type="button" class="act-btn{{if not .Audio}} active{{end}}" data-cam="{{.Name}}" data-action="audio" data-body='{"enabled":false}' data-property="audio" data-value="off">Audio off</button>
+                </span>
+                <span class="button-group" role="group" aria-label="Stream">
+                    <button onclick="restartStream('{{.Name}}')" title="Delete and re-add the go2rtc stream">Restart Stream</button>
+                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="stream" data-body='{"action":"stop"}' title="Remove the go2rtc stream; the bridge stops connecting until Start">Stop</button>
+                    <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="stream" data-body='{"action":"start"}' title="Add the go2rtc stream again">Start</button>
+                </span>
+            </div>
+            {{if .HEVC}}
+            <div class="lan-hint" id="hevc-hint" hidden>This camera sends H.265, which this browser does not play. In <b>Camera settings</b>, <b>Bridge</b>, set <b>Substream</b> to H.264, and this page plays the substream.</div>
             {{end}}
             {{if .Speak}}
             <div class="speak" data-cam="{{.Name}}">
-                <h3>Voice message <small class="speak-status" aria-live="polite"></small></h3>
-                <div class="speak-row">
+                <h3 class="controls-title">Voice message <small class="speak-status" aria-live="polite"></small></h3>
+                <div class="speak-row actions">
                     <button type="button" class="speak-rec" title="Record, then press again to send">&#127908; Record</button>
                     <button type="button" class="speak-upload" title="Send an audio file (max 60s)">&#128193; Send file</button>
                     <input type="file" class="speak-file" accept="audio/*" hidden>
                 </div>
             </div>
             {{end}}
+        </div>
+        <div class="camera-meta">
             <table>
                 <tr><td>Model</td><td>{{.ModelName}} ({{.Model}})</td></tr>
                 <tr><td>State</td><td><span class="state-badge {{.StateClass}}" data-cam="{{.Name}}" title="{{.VideoTitle}}">{{.State}}</span> <span class="video-badge {{.Video}}" data-cam="{{.Name}}" title="{{.VideoTitle}}">{{videoLabel .Video}}</span></td></tr>
@@ -555,6 +710,7 @@ const cameraHTML = `<!DOCTYPE html>
                 <tr><td>IP</td><td class="cam-ip" data-cam="{{.Name}}">{{.IP}}</td></tr>
                 <tr><td>MAC</td><td>{{.MAC}}</td></tr>
                 <tr><td>Firmware</td><td>{{.FWVersion}}</td></tr>
+                {{if .Battery}}<tr><td>Battery</td><td>{{.Battery}}</td></tr>{{end}}
                 <tr><td>Alerts</td><td><a href="{{.BasePath}}/alerts?camera={{.Name}}">View motion/sound alerts</a></td></tr>
             </table>
             <h3 class="controls-title">Network <small>(where the bridge thinks this camera is)</small></h3>
@@ -580,79 +736,103 @@ const cameraHTML = `<!DOCTYPE html>
                 <code class="copy-btn" data-url="{{.RTSPURL}}" title="Click to copy">{{.RTSPURL}}</code>
                 <code class="copy-btn" data-url="{{.HLSURL}}" title="Click to copy">{{.HLSURL}}</code>
                 {{if .RTSPSubURL}}<code class="copy-btn" data-url="{{.RTSPSubURL}}" title="Click to copy (substream)">{{.RTSPSubURL}}</code>{{end}}
+                {{range $i, $u := .LensURLs}}<code class="copy-btn" data-url="{{$u}}" title="Click to copy ({{(index $.Lenses $i).Nickname}})">{{$u}}</code>
+                {{end}}
+                {{range .ONVIFURLs}}<code class="copy-btn" data-url="{{.URL}}" title="Click to copy (ONVIF device{{with .Part}}, {{.}}{{end}})">{{.URL}}</code>
+                {{end}}
             </div>
-            <div class="actions">
-                <button onclick="restartStream('{{.Name}}')" title="Delete and re-add the go2rtc stream">Restart Stream</button>
-                <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="stream" data-body='{"action":"stop"}' title="Remove the go2rtc stream; the bridge stops connecting until Start">Stop</button>
-                <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="stream" data-body='{"action":"start"}' title="Add the go2rtc stream again">Start</button>
-                <button onclick="setQuality('{{.Name}}', 'hd')">HD</button>
-                <button onclick="setQuality('{{.Name}}', 'sd')">SD</button>
-                <button type="button" class="act-btn{{if .Audio}} active{{end}}" data-cam="{{.Name}}" data-action="audio" data-body='{"enabled":true}' data-property="audio" data-value="on">Audio on</button>
-                <button type="button" class="act-btn{{if not .Audio}} active{{end}}" data-cam="{{.Name}}" data-action="audio" data-body='{"enabled":false}' data-property="audio" data-value="off">Audio off</button>
-                <button type="button" class="snap-btn" data-cam="{{.Name}}" title="Take snapshot (saves to SNAPSHOT_PATH)">📷 Snapshot</button>
-                <button type="button" class="record-btn {{if .Recording}}on{{end}}" data-cam="{{.Name}}" data-recording="{{.Recording}}">{{if .Recording}}⏹ Stop Recording{{else}}⏺ Start Recording{{end}}</button>
-            </div>
-            <h3 class="controls-title">Camera <small>(settings on the camera itself, via Wyze)</small></h3>
-            <div class="actions camera-controls" data-cam="{{.Name}}">
-                {{if .TUTKSettings}}
-                <span class="control-label">Flip horizontal</span>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="hor_flip" data-value="on">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="hor_flip" data-value="off">Off</button>
-                <span class="control-label">Flip vertical</span>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="ver_flip" data-value="on">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="ver_flip" data-value="off">Off</button>
-                <span class="control-label">Status light</span>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="status_light" data-value="on">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="status_light" data-value="off">Off</button>
-                <span class="control-label">IR LED</span>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="irled" data-value="on">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="irled" data-value="off">Off</button>
-                <span class="control-label">Motion tagging</span>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="motion_tagging" data-value="on">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="motion_tagging" data-value="off">Off</button>
-                <span class="control-label">Bitrate</span>
-                <form class="prop-num" data-cam="{{.Name}}" data-property="bitrate" autocomplete="off"><input type="number" min="1" max="1000" required aria-label="Bitrate in kbps"> <small>kbps</small> <button type="submit">Set</button></form>
-                <span class="control-label">FPS</span>
-                <form class="prop-num" data-cam="{{.Name}}" data-property="fps" autocomplete="off"><input type="number" min="1" max="30" required aria-label="Frames per second"> <button type="submit">Set</button></form>
-                <span class="control-label">Photo</span>
-                <button type="button" class="act-btn" data-cam="{{.Name}}" data-action="photo" title="Save a photo to the camera's microSD card">Take photo</button>
-                {{end}}
-                {{if .NightVision}}
-                <span class="control-label">Night vision</span>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="night_vision" data-value="auto">Auto</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="night_vision" data-value="on">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="night_vision" data-value="off">Off</button>
-                {{end}}
-                {{if .Spotlight}}
-                <span class="control-label">Spotlight</span>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="spotlight" data-value="on">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="spotlight" data-value="off">Off</button>
-                {{end}}
-                {{if .MotionDetection}}
-                <span class="control-label">Motion detection</span>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="motion_detection" data-value="on">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="motion_detection" data-value="off">Off</button>
-                {{end}}
-                {{if .Notifications}}
-                <span class="control-label">Notifications</span>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="notifications" data-value="on">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="notifications" data-value="off">Off</button>
-                {{end}}
-                {{if .Siren}}
-                <span class="control-label">Siren</span>
-                <button type="button" class="prop-btn danger" data-cam="{{.Name}}" data-property="siren" data-value="on" data-confirm="Sound the siren on {{.Nickname}}?">On</button>
-                <button type="button" class="prop-btn" data-cam="{{.Name}}" data-property="siren" data-value="off">Off</button>
-                {{end}}
-                {{if .Power}}
-                <span class="control-label">Power</span>
-                <button type="button" class="act-btn{{if eq .PowerState "on"}} active{{end}}" data-cam="{{.Name}}" data-action="power" data-body='{"state":"on"}' data-property="power" data-value="on">On</button>
-                <button type="button" class="act-btn{{if eq .PowerState "off"}} active{{end}}" data-cam="{{.Name}}" data-action="power" data-body='{"state":"off"}' data-property="power" data-value="off" data-confirm="Turn {{.Nickname}} off? It stops streaming until you turn it on.">Off</button>
-                {{end}}
-                <span class="control-label"></span>
-                <button type="button" class="reboot-btn danger" data-cam="{{.Name}}" data-nickname="{{.Nickname}}" title="Reboot the camera itself (takes a minute to come back)">⟲ Reboot camera</button>
-            </div>
-            {{if .TUTKSettings}}<p class="settings-state" id="settings-state"></p>{{end}}
         </div>
+        <aside class="settings-drawer camera-controls" id="camera-settings" data-cam="{{.Name}}" aria-label="Camera settings" tabindex="-1" hidden>
+            <div class="drawer-head">
+                <h2>Camera settings</h2>
+                <button type="button" class="drawer-close" id="drawer-close" title="Close (Esc)" aria-label="Close">&times;</button>
+            </div>
+            <div class="drawer-tabs" role="tablist">
+                {{range $i, $t := .Tabs}}<button type="button" role="tab" id="tab-{{$i}}" aria-controls="panel-{{$i}}" aria-selected="{{if $i}}false{{else}}true{{end}}"{{if $i}} tabindex="-1"{{end}}>{{$t.Name}}</button>
+                {{end}}
+            </div>
+            {{range $i, $t := .Tabs}}
+            <div class="drawer-panel" role="tabpanel" id="panel-{{$i}}" aria-labelledby="tab-{{$i}}"{{if $i}} hidden{{end}}>
+                {{if .PTZ}}
+                <div class="ptz" data-cam="{{$.Name}}">
+                    <p class="ptz-pos" aria-live="polite"></p>
+                    <div class="ptz-pad">
+                        <button type="button" class="ptz-btn ptz-up" data-dir="up" title="Tilt up (hold)" aria-label="Tilt up">&#9650;</button>
+                        <button type="button" class="ptz-btn ptz-left" data-dir="left" title="Pan left (hold)" aria-label="Pan left">&#9664;</button>
+                        {{if $.TUTKSettings}}<button type="button" class="ptz-btn ptz-home" data-ptz-home title="Recalibrate and return home (~20s)" aria-label="Home">&#8962;</button>{{end}}
+                        <button type="button" class="ptz-btn ptz-right" data-dir="right" title="Pan right (hold)" aria-label="Pan right">&#9654;</button>
+                        <button type="button" class="ptz-btn ptz-down" data-dir="down" title="Tilt down (hold)" aria-label="Tilt down">&#9660;</button>
+                    </div>
+                    {{if $.TUTKSettings}}<label class="ptz-speed">Speed <input type="range" min="1" max="9" value="5"></label>{{end}}
+                    <p class="ptz-hint">Tap to step {{if not $.TUTKSettings}}about {{end}}15&deg;; hold to move continuously. Arrow keys work too.</p>
+                </div>
+                {{if $.TUTKSettings}}
+                <div class="control">
+                    <span class="control-label">Pan cruise</span>
+                    <span class="button-group" role="group" aria-label="Pan cruise">
+                        <button type="button" class="act-btn" data-cam="{{$.Name}}" data-action="ptz" data-body='{"action":"cruise","on":true}' data-property="pan_cruise" data-value="on">On</button>
+                        <button type="button" class="act-btn" data-cam="{{$.Name}}" data-action="ptz" data-body='{"action":"cruise","on":false}' data-property="pan_cruise" data-value="off">Off</button>
+                    </span>
+                </div>
+                {{end}}
+                <div class="control">
+                    <span class="control-label">{{if $.TUTKSettings}}Cruise point{{else}}Waypoint{{end}}</span>
+                    <span class="button-group" role="group" aria-label="{{if $.TUTKSettings}}Cruise point{{else}}Waypoint{{end}}">
+                        <button type="button" class="act-btn" data-cam="{{$.Name}}" data-action="ptz" data-body='{"action":"point","point":1}' title="Go to the point stored in the Wyze app">1</button>
+                        <button type="button" class="act-btn" data-cam="{{$.Name}}" data-action="ptz" data-body='{"action":"point","point":2}'>2</button>
+                        <button type="button" class="act-btn" data-cam="{{$.Name}}" data-action="ptz" data-body='{"action":"point","point":3}'>3</button>
+                        <button type="button" class="act-btn" data-cam="{{$.Name}}" data-action="ptz" data-body='{"action":"point","point":4}'>4</button>
+                    </span>
+                </div>
+                {{end}}
+                {{range .Controls}}
+                <div class="control" data-control="{{.Property}}"{{if .Hidden}} hidden{{end}}>
+                    <span class="control-label">{{.Label}}</span>
+                    {{if .Options}}
+                    <span class="button-group" role="group" aria-label="{{.Label}}">
+                        {{$c := .}}{{range .Options}}<button type="button" class="prop-btn{{if .Confirm}} danger{{end}}" data-cam="{{$.Name}}" data-property="{{$c.Property}}" data-value="{{.Value}}"{{with .Hint}} title="{{.}}"{{end}}{{with .Confirm}} data-confirm="{{$.Nickname}}: {{.}}"{{end}}>{{.Label}}</button>
+                        {{end}}
+                    </span>
+                    {{else}}
+                    <form class="prop-num" data-cam="{{$.Name}}" data-property="{{.Property}}" autocomplete="off"><input {{if .Color}}type="color"{{else}}type="number" min="{{.Min}}" max="{{.Max}}"{{if .Step}} step="{{.Step}}"{{end}} placeholder="{{.Min}}-{{.Max}}"{{end}} required aria-label="{{.Label}}{{with .Unit}} in {{.}}{{end}}">{{with .Unit}} <small>{{.}}</small>{{end}} <button type="submit">Set</button></form>
+                    {{end}}
+                </div>
+                {{end}}
+                {{if .Bridge}}<p class="option-hint">Settings of the bridge for this camera, saved at once. Default uses the bridge's configuration.</p>{{end}}
+                {{range .Bridge}}
+                <div class="control bridge-option">
+                    <span class="control-label">{{.Label}}<small class="option-hint">{{.Hint}}</small></span>
+                    <span class="button-group" role="group" aria-label="{{.Label}}">
+                        {{$o := .}}{{range .Choices}}<button type="button" class="act-btn{{if eq .Value $o.Saved}} active{{end}}" data-cam="{{$.Name}}" data-action="option" data-body='{"option":"{{$o.Name}}","value":"{{.Value}}"}' data-property="option_{{$o.Name}}" data-value="{{.Value}}"{{if $o.Reload}} data-reload{{end}}>{{.Label}}</button>
+                        {{end}}
+                    </span>
+                </div>
+                {{end}}
+                {{if .Device}}
+                {{if $.TUTKSettings}}
+                <div class="control">
+                    <span class="control-label">Photo</span>
+                    <button type="button" class="act-btn" data-cam="{{$.Name}}" data-action="photo" title="Save a photo to the camera's microSD card">Take photo</button>
+                </div>
+                {{end}}
+                {{if $.Power}}
+                <div class="control">
+                    <span class="control-label">Power</span>
+                    <span class="button-group" role="group" aria-label="Power">
+                        <button type="button" class="act-btn{{if eq $.PowerState "on"}} active{{end}}" data-cam="{{$.Name}}" data-action="power" data-body='{"state":"on"}' data-property="power" data-value="on">On</button>
+                        <button type="button" class="act-btn{{if eq $.PowerState "off"}} active{{end}}" data-cam="{{$.Name}}" data-action="power" data-body='{"state":"off"}' data-property="power" data-value="off" data-confirm="Turn {{$.Nickname}} off? It stops streaming until you turn it on.">Off</button>
+                    </span>
+                </div>
+                {{end}}
+                <div class="control">
+                    <span class="control-label">Restart the camera</span>
+                    <button type="button" class="reboot-btn danger" data-cam="{{$.Name}}" data-nickname="{{$.Nickname}}" title="Reboot the camera itself (takes a minute to come back)">⟲ Reboot camera</button>
+                </div>
+                {{end}}
+            </div>
+            {{end}}
+            {{if .Readback}}<p class="settings-state" id="settings-state" aria-live="polite"></p>{{end}}
+        </aside>
     </main>
     <script src="{{.BasePath}}/static/app.js"></script>
 </body>
@@ -726,6 +906,27 @@ const settingsHTML = `<!DOCTYPE html>
                 {{end}}
                 </tbody>
             </table>
+        </section>
+
+        <section class="settings-card" id="onvif-card">
+            <h2>ONVIF devices <small>(click to copy)</small></h2>
+            {{with .ONVIFInfo}}
+            <p class="settings-intro">Add each camera to your NVR as its own device. An NVR that takes only a host and a port needs a port for each camera: turn on <code>ONVIF_CAMERA_PORTS</code> (add-on: <b>Camera Ports</b> in the <b>onvif</b> section). UniFi Protect takes only one camera from each IP address: a second one from this bridge replaces the first.</p>
+            <p class="settings-note">{{if .User}}The NVR must log in as <code>{{.User}}</code>, with that user's password from the configuration. Enter them in the NVR's own fields, not in the address.{{else}}No ONVIF user is set, so anyone on the network can use these devices.{{end}}</p>
+            {{if .Ports}}<p class="settings-note">A changed port works right away and is saved. Change the address in the NVR too. An empty port picks the next free one.</p>{{end}}
+            <table class="excluded-table" id="onvif-table">
+                <thead><tr><th>Camera</th>{{if .Ports}}<th>Port</th>{{end}}<th>Host and port</th><th>Full address</th></tr></thead>
+                <tbody>
+                {{range .Rows}}
+                <tr><td>{{.Camera}}</td>{{if $.ONVIFInfo.Ports}}<td>{{if .Fixed}}{{.Port}} <small>set in the configuration</small>{{else}}<form class="onvif-port" data-device="{{.Device}}" autocomplete="off"><input type="number" name="port" min="1" max="65535" value="{{.Port}}" aria-label="ONVIF port of {{.Camera}}"> <button type="submit">Save</button> <span class="quality-status" aria-live="polite"></span></form>{{end}}</td>{{end}}<td>{{if .HostPort}}<code class="copy-btn" data-url="{{.HostPort}}" title="Click to copy">{{.HostPort}}</code>{{else}}needs the full address{{end}}</td><td><code class="copy-btn" data-url="{{.URL}}" title="Click to copy">{{.URL}}</code></td></tr>
+                {{else}}
+                <tr class="empty"><td colspan="{{if .Ports}}4{{else}}3{{end}}">No ONVIF devices yet.</td></tr>
+                {{end}}
+                </tbody>
+            </table>
+            {{else}}
+            <p class="settings-intro">ONVIF is off. To serve the cameras to an NVR, set <code>ONVIF_ENABLED=true</code> (add-on: <b>Enable ONVIF</b> in the <b>onvif</b> section).</p>
+            {{end}}
         </section>
 
         <section class="settings-card">

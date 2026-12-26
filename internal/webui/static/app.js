@@ -10,6 +10,7 @@
     // SSE connection for real-time updates
     let eventSource = null;
     let reloadTimer = null;
+    let reconnectTimer = null;
 
     function connectSSE() {
         if (eventSource) {
@@ -17,6 +18,10 @@
         }
 
         eventSource = new EventSource(B + '/events');
+
+        // Events sent before the connection opened are lost: read the
+        // current state of each camera.
+        eventSource.onopen = syncCameras;
 
         eventSource.addEventListener('camera_state', function(e) {
             const data = JSON.parse(e.data);
@@ -33,8 +38,7 @@
 
         eventSource.addEventListener('camera_removed', function(e) {
             const data = JSON.parse(e.data);
-            const card = document.querySelector('[data-cam="' + data.name + '"]');
-            if (card) card.remove();
+            document.querySelectorAll('.camera-card[data-cam="' + data.name + '"]').forEach(function(card) { card.remove(); });
             refreshChips();
         });
 
@@ -42,11 +46,10 @@
             // Only update placeholder <img> for non-streaming cards; streaming
             // cards show live video via <video-rtc> and don't need snapshots.
             const data = JSON.parse(e.data);
-            const img = document.querySelector('.camera-card[data-cam="' + data.name + '"] .camera-preview img');
-            if (img) {
-                img.src = B + '/api/snapshot/' + data.name + '?t=' + Date.now();
+            document.querySelectorAll('.camera-card[data-cam="' + data.name + '"] .camera-preview img').forEach(function(img) {
+                img.src = B + '/api/snapshot/' + data.name + '?cached=1&t=' + Date.now();
                 img.style.display = '';
-            }
+            });
         });
 
         eventSource.addEventListener('bridge_status', function(e) {
@@ -91,9 +94,26 @@
         });
 
         eventSource.onerror = function() {
-            // Reconnect after a delay
-            setTimeout(connectSSE, 5000);
+            // Close it, or the browser reconnects too.
+            eventSource.close();
+            clearTimeout(reconnectTimer);
+            reconnectTimer = setTimeout(connectSSE, 3000);
         };
+    }
+
+    function syncCameras() {
+        if (!document.querySelector('[data-cam]')) return;
+        fetch(B + '/api/cameras')
+            .then(function(resp) { return resp.json(); })
+            .then(function(cams) {
+                cams.forEach(function(cam) {
+                    updateCameraState(cam.name, cam.state, cam.quality);
+                    updateVideoUI(cam);
+                    updateLanHint(cam.name, cam.lan_absent, cam.lan_sweep_misses);
+                });
+                refreshChips();
+            })
+            .catch(function(err) { console.error('Camera state read failed:', err); });
     }
 
     // Video badge (grid + detail page) and the detail page's last video
@@ -118,44 +138,65 @@
         const lv = document.querySelector('.cam-last-video[data-cam="' + data.name + '"]');
         if (lv && data.video === 'live') lv.textContent = 'just now';
         if (data.video === 'live') {
-            const hint = document.querySelector('.lan-hint[data-cam="' + data.name + '"]');
-            if (hint) hint.hidden = true;
+            document.querySelectorAll('.lan-hint[data-cam="' + data.name + '"]').forEach(function(hint) { hint.hidden = true; });
         }
     }
 
     // The hint stays hidden while video is flowing even if the resolver
     // can't see the camera (a VLAN'd camera that streams fine, say).
     function updateLanHint(name, absent, misses) {
-        const hint = document.querySelector('.lan-hint[data-cam="' + name + '"]');
-        if (!hint) return;
         const badge = document.querySelector('.video-badge[data-cam="' + name + '"]');
         const live = badge && badge.classList.contains('live');
-        const n = hint.querySelector('.lan-hint-misses');
-        if (n && typeof misses === 'number') n.textContent = misses;
-        hint.hidden = !(absent && !live);
+        document.querySelectorAll('.lan-hint[data-cam="' + name + '"]').forEach(function(hint) {
+            const n = hint.querySelector('.lan-hint-misses');
+            if (n && typeof misses === 'number') n.textContent = misses;
+            hint.hidden = !(absent && !live);
+        });
     }
 
     function updateCameraState(name, state, quality) {
-        const card = document.querySelector('[data-cam="' + name + '"]');
-        if (!card) return;
-
-        card.setAttribute('data-state', state);
-
-        const badge = card.querySelector('.state-badge');
-        if (badge) {
+        // A camera with two lenses has two cards.
+        document.querySelectorAll('.camera-card[data-cam="' + name + '"]').forEach(function(card) {
+            card.setAttribute('data-state', state);
+            // A battery camera plays only from its Play button.
+            if (state === 'streaming' && !card.getAttribute('data-manual')) addPlayer(card);
+        });
+        const badges = document.querySelectorAll('.state-badge[data-cam="' + name + '"]');
+        if (!badges.length) return;
+        badges.forEach(function(badge) {
             // Keep the degraded marker: whether video is arriving is
             // the camera_video event's to say, not this one's.
-            var degraded = badge.classList.contains('degraded');
+            const degraded = badge.classList.contains('degraded');
             badge.textContent = state;
             badge.className = 'state-badge ' + state;
             if (degraded && state === 'streaming') badge.classList.add('degraded');
-        }
+        });
 
         // Update quality on detail page
         const qualityEl = document.getElementById('quality');
         if (qualityEl && quality) {
             qualityEl.textContent = quality;
         }
+    }
+
+    function wirePlayButtons() {
+        document.querySelectorAll('.play-btn').forEach(function(btn) {
+            btn.addEventListener('click', function() {
+                addPlayer(btn.closest('.camera-card'));
+                btn.remove();
+            });
+        });
+    }
+
+    // A tile drawn before its camera connected has a still picture. Put
+    // the player in its place.
+    function addPlayer(card) {
+        const preview = card.querySelector('.camera-preview');
+        const tpl = preview && preview.querySelector('template.player');
+        if (!tpl) return;
+        const img = preview.querySelector('img');
+        if (img) img.remove();
+        tpl.replaceWith(tpl.content.cloneNode(true));
     }
 
     // Camera actions (used on detail page)
@@ -186,9 +227,24 @@
             .catch(function(err) { console.error('Quality change failed:', err); });
     };
 
+    // Shows a control that is hidden until the camera reports its setting.
+    function showControl(property) {
+        const row = document.querySelector('.control[data-control="' + property + '"]');
+        if (row) row.hidden = false;
+    }
+
     // Marks the button of each property whose value matches the camera's,
-    // and fills the number fields (bitrate, fps).
+    // and fills the number and color fields.
     function markSettings(settings) {
+        // irled and ir_range switch the same LEDs. Only a camera with far
+        // and near IR LEDs reports ir_range.
+        if (settings.ir_range) {
+            settings.irled = settings.ir_range === 'off' ? 'off' : 'on';
+            showControl('ir_range');
+        } else if (settings.irled) {
+            settings.ir_range = settings.irled === 'off' ? 'off' : 'far';
+        }
+        if (settings.night_trigger) showControl('night_trigger');
         document.querySelectorAll('.prop-btn, .act-btn[data-property]').forEach(function(btn) {
             const prop = btn.getAttribute('data-property');
             if (!(prop in settings)) return;
@@ -203,15 +259,82 @@
         });
     }
 
-    // Reads the camera's TUTK settings over its live session. The page's
-    // player opens that session, so a 409 (no session yet) or a 502 (the
-    // session failed) is tried again a few times.
+    // The camera settings drawer. It opens over the information column, so
+    // the video stays in view. Its state and tab stay for the next page.
+    // The first opening reads the values from the camera.
+    function wireSettingsDrawer() {
+        const drawer = document.getElementById('camera-settings');
+        const opener = document.getElementById('drawer-btn');
+        if (!drawer || !opener) return;
+        const tabs = Array.from(drawer.querySelectorAll('[role="tab"]'));
+        const panels = Array.from(drawer.querySelectorAll('[role="tabpanel"]'));
+        let loaded = false;
+
+        const show = function(open) {
+            drawer.hidden = !open;
+            opener.setAttribute('aria-expanded', open ? 'true' : 'false');
+            store('wb-drawer', open ? 'open' : '');
+            if (open && !loaded) {
+                loaded = true;
+                loadSettings();
+            }
+        };
+        const select = function(i) {
+            tabs.forEach(function(tab, n) {
+                tab.setAttribute('aria-selected', n === i ? 'true' : 'false');
+                tab.tabIndex = n === i ? 0 : -1;
+                panels[n].hidden = n !== i;
+            });
+            store('wb-drawer-tab', tabs[i].textContent);
+        };
+
+        opener.addEventListener('click', function() {
+            show(drawer.hidden);
+            if (!drawer.hidden) drawer.focus();
+        });
+        const close = function() {
+            show(false);
+            opener.focus();
+        };
+        document.getElementById('drawer-close').addEventListener('click', close);
+        document.addEventListener('keydown', function(e) {
+            if (e.key === 'Escape' && !drawer.hidden) close();
+        });
+        tabs.forEach(function(tab, i) {
+            tab.addEventListener('click', function() { select(i); });
+            tab.addEventListener('keydown', function(e) {
+                const step = { ArrowLeft: -1, ArrowRight: 1 }[e.key];
+                if (!step) return;
+                e.preventDefault();
+                const next = (i + step + tabs.length) % tabs.length;
+                select(next);
+                tabs[next].focus();
+            });
+        });
+
+        const last = tabs.findIndex(function(tab) { return tab.textContent === stored('wb-drawer-tab'); });
+        if (last > 0) select(last);
+        if (stored('wb-drawer') === 'open') show(true);
+    }
+
+    // Local storage is not available in some private windows.
+    function store(key, value) {
+        try { localStorage.setItem(key, value); } catch (e) { /* not kept */ }
+    }
+    function stored(key) {
+        try { return localStorage.getItem(key); } catch (e) { return null; }
+    }
+
+    // Reads the camera's settings. A TUTK camera gives them over its live
+    // session. The page's player opens that session, so a 409 (no session
+    // yet) or a 502 (the session failed) is tried again a few times.
     function loadSettings() {
         const box = document.querySelector('.camera-controls');
         const note = document.getElementById('settings-state');
         if (!box || !note) return;
         const cam = box.getAttribute('data-cam');
         let tries = 0;
+        note.textContent = 'Reading the current values...';
         function read() {
             fetch(B + '/api/cameras/' + cam + '/settings')
                 .then(function(resp) {
@@ -247,6 +370,7 @@
         const cam = btn.getAttribute('data-cam');
         const title = btn.getAttribute('title');
         btn.disabled = true;
+        btn.classList.add('sending');
         fetch(B + '/api/cameras/' + cam + '/' + action, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -255,9 +379,10 @@
             .then(function(resp) {
                 return resp.json().catch(function() { return {}; }).then(function(j) {
                     if (!resp.ok) throw new Error(j.error || (resp.status + ' ' + resp.statusText));
+                    return j;
                 });
             })
-            .then(function() {
+            .then(function(j) {
                 btn.classList.add('sent');
                 const prop = btn.getAttribute('data-property');
                 if (prop && btn.hasAttribute('data-value')) {
@@ -265,6 +390,10 @@
                     s[prop] = btn.getAttribute('data-value');
                     markSettings(s);
                 }
+                // The change also shows on another control.
+                if (j.settings) markSettings(j.settings);
+                // The page has other controls or URLs after this change.
+                if (btn.hasAttribute('data-reload')) location.reload();
             })
             .catch(function(err) {
                 console.error(action + ' failed:', err);
@@ -272,6 +401,7 @@
                 btn.setAttribute('title', err.message);
             })
             .finally(function() {
+                btn.classList.remove('sending');
                 setTimeout(function() {
                     btn.classList.remove('sent', 'failed');
                     if (title === null) btn.removeAttribute('title'); else btn.setAttribute('title', title);
@@ -289,7 +419,7 @@
                 sendControl(btn, 'property', { property: btn.getAttribute('data-property'), value: btn.getAttribute('data-value') });
             });
         });
-        // Number settings (bitrate, fps): the form's Set button sends it.
+        // Number and color settings: the form's Set button sends the value.
         document.querySelectorAll('.prop-num').forEach(function(form) {
             const btn = form.querySelector('button');
             btn.setAttribute('data-cam', form.getAttribute('data-cam'));
@@ -449,6 +579,37 @@
                     sel.value = btn.dataset.all;
                     chain = chain.then(function() { return send(sel); });
                 });
+            });
+        });
+    }
+
+    // ONVIF ports: save one, then load the page again for the new address.
+    function wireONVIFPorts() {
+        document.querySelectorAll('.onvif-port').forEach(function(form) {
+            form.addEventListener('submit', function(e) {
+                e.preventDefault();
+                const status = form.querySelector('.quality-status');
+                const btn = form.querySelector('button');
+                btn.disabled = true;
+                status.textContent = 'Saving…';
+                status.className = 'quality-status';
+                fetch(B + '/api/onvif/port', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ device: form.dataset.device, port: Number(form.elements.port.value) })
+                })
+                    .then(function(resp) {
+                        return resp.json().then(function(data) {
+                            if (!resp.ok) throw new Error(data.error || (resp.status + ' ' + resp.statusText));
+                            location.reload();
+                        });
+                    })
+                    .catch(function(err) {
+                        console.error('ONVIF port change failed:', err);
+                        status.textContent = String(err.message || err);
+                        status.className = 'quality-status failed';
+                        btn.disabled = false;
+                    });
             });
         });
     }
@@ -645,6 +806,39 @@
         });
     }
 
+    // Reconnect button on a tile with no video: the server starts its
+    // retry waits again and connects now, then the player does the same.
+    // The button stays off for a while, because a connect takes some
+    // seconds to give a picture.
+    function wireReconnectButtons() {
+        document.querySelectorAll('.reconnect-btn').forEach(function(btn) {
+            btn.addEventListener('click', function(e) {
+                e.preventDefault();
+                const cam = btn.getAttribute('data-cam');
+                if (!cam || btn.disabled) return;
+                btn.disabled = true;
+                btn.textContent = 'Reconnecting…';
+                const done = function(wait) {
+                    setTimeout(function() {
+                        btn.disabled = false;
+                        btn.textContent = 'Reconnect';
+                    }, wait);
+                };
+                fetch(B + '/api/cameras/' + cam + '/restart', { method: 'POST' })
+                    .then(function(resp) {
+                        if (!resp.ok) throw new Error(resp.status + ' ' + resp.statusText);
+                        const player = btn.parentElement.querySelector('video-rtc');
+                        if (player && player.reconnect) player.reconnect();
+                        done(15000);
+                    })
+                    .catch(function(err) {
+                        console.error('Reconnect failed:', err);
+                        done(0);
+                    });
+            });
+        });
+    }
+
     // Ignore button: POST /api/cameras/{name}/ignore after a confirm.
     // The server drops the camera and persists its MAC; the SSE
     // camera_removed event takes the card off the grid, and the page
@@ -707,7 +901,7 @@
     // sees the same grid.
     function currentOrder() {
         return Array.prototype.map.call(document.querySelectorAll('#camera-grid .camera-card'), function(card) {
-            return card.getAttribute('data-cam');
+            return card.getAttribute('data-tile');
         });
     }
 
@@ -718,7 +912,7 @@
         document.querySelectorAll('#camera-grid .camera-card').forEach(function(card) {
             const preview = card.querySelector('.camera-preview');
             const deg = preview ? parseInt(preview.getAttribute('data-rot') || '0', 10) : 0;
-            if (deg) rot[card.getAttribute('data-cam')] = deg;
+            if (deg) rot[card.getAttribute('data-tile')] = deg;
         });
         return rot;
     }
@@ -902,13 +1096,16 @@
         wireSnapButtons();
         wireRecordButtons();
         wireIgnoreButtons();
+        wireReconnectButtons();
+        wirePlayButtons();
         wireRestoreButtons();
         wirePropertyButtons();
-        loadSettings();
+        wireSettingsDrawer();
         wireRebootButtons();
         wirePinForms();
         wireRulesForm();
         wireQualityTable();
+        wireONVIFPorts();
         wireLockButton();
         wireDragHandles();
         wireRotateButtons();
@@ -925,7 +1122,7 @@
         init();
     }
 
-    // ── Pan / tilt (camera detail page, TUTK pan cams only) ──────────
+    // ── Pan / tilt (camera detail page, TUTK and Lake pan cams) ──────
     // Press-and-hold: "move" on press, "stop" on release. The motor
     // keeps turning until stopped or it reaches a travel limit.
     function initPTZ() {
@@ -933,6 +1130,8 @@
         if (!box) return;
         var cam = box.getAttribute('data-cam');
         var posEl = box.querySelector('.ptz-pos');
+        // Only a TUTK camera has a speed, a home position and a position
+        // to read.
         var speedEl = box.querySelector('.ptz-speed input');
         var moving = null;
         var pending = [];   // cancel functions for hold timers not yet fired
@@ -959,6 +1158,7 @@
         }
 
         function refresh() {
+            if (!speedEl) return;
             fetch(B + '/api/cameras/' + cam + '/ptz').then(function(r) {
                 return r.ok ? r.json() : null;
             }).then(function(j) {
@@ -975,7 +1175,9 @@
         function start(dir) {
             if (moving === dir) return;
             moving = dir;
-            api({ action: 'move', direction: dir, speed: parseInt(speedEl.value, 10) }).catch(showError);
+            var body = { action: 'move', direction: dir };
+            if (speedEl) body.speed = parseInt(speedEl.value, 10);
+            api(body).catch(showError);
         }
 
         function stop() {
@@ -1041,7 +1243,7 @@
         var keys = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down' };
         document.addEventListener('keydown', function(e) {
             var dir = keys[e.key];
-            if (!dir || e.target.closest('input, textarea, select')) return;
+            if (!dir || e.target.closest('input, textarea, select, [role="tab"]')) return;
             e.preventDefault();
             start(dir);
         });

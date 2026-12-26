@@ -35,12 +35,16 @@ type Client struct {
 	ctl     cameraControl
 	cmd     *camcmd.Sender
 	gwell   camcmd.Gwell
+	lake    lakeControl
 	// reader reads settings from a live session; wokenReader also dials
 	// a camera with no viewer. polling holds the cameras with a poll
 	// read waiting (readback.go).
 	reader       paramReader
 	wokenReader  paramReader
 	polling      sync.Map
+	irRange      sync.Map // names of the cameras that reported far and near IR LEDs
+	nightTrigger sync.Map // names of the cameras that reported night_trigger
+	cloudSets    sync.Map // camera name to the time of the last set (cloudstate.go)
 	publishHook  func(topic, payload string, retained bool)
 	sirenEnabled bool
 	bridgeIP     string
@@ -79,7 +83,7 @@ type Config struct {
 	APIPort  int
 	// Version is the bridge version, for bridge/version and the HA device.
 	Version string
-	// Substream says whether a camera has a SUBSTREAM_WIDTH stream, for
+	// Substream says whether a camera has a <cam>_sub stream, for
 	// rtsp_sub_url in stream_info. nil is none.
 	Substream func(cam string) bool
 }
@@ -260,6 +264,10 @@ func (c *Client) publish(topic, payload string, retained bool) {
 }
 
 func (c *Client) publishBytes(topic string, payload []byte, retained bool) {
+	if c.publishHook != nil {
+		c.publishHook(topic, string(payload), retained)
+		return
+	}
 	c.publishGuarded(topic, payload, retained)
 }
 

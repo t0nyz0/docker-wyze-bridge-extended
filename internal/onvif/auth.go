@@ -163,6 +163,23 @@ func normalizeMAC(mac string) string {
 	return b.String()
 }
 
+// SubMAC is the MAC of the second device of a camera, the one for its
+// substream. It differs from mac in the locally administered bit. A client
+// takes two devices with one MAC as the same camera.
+func SubMAC(mac string) string {
+	b, _ := hex.DecodeString(strings.ReplaceAll(colonMAC(mac), ":", ""))
+	b[0] ^= 0x02
+	return strings.ToUpper(hex.EncodeToString(b))
+}
+
+// LensMAC is the MAC of the device for one lens of a camera, as SubMAC is
+// for the substream.
+func LensMAC(mac string, lens int) string {
+	b, _ := hex.DecodeString(strings.ReplaceAll(colonMAC(mac), ":", ""))
+	b[0] ^= 0x02 | byte(lens)<<2
+	return strings.ToUpper(hex.EncodeToString(b))
+}
+
 // colonMAC formats a MAC as aa:bb:cc:dd:ee:ff. A value that is not
 // 12 hex digits gives a locally administered MAC derived from it.
 func colonMAC(mac string) string {

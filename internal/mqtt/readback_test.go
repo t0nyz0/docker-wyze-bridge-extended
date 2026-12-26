@@ -3,6 +3,7 @@ package mqtt
 import (
 	"context"
 	"maps"
+	"slices"
 	"sync"
 	"testing"
 
@@ -18,6 +19,36 @@ type fakeReader struct {
 	mu     sync.Mutex
 	reads  int
 	vpHits int
+	ir     wyzectl.IRRange
+	night  wyzectl.NightTrigger
+	light  *wyzectl.LightInfo
+}
+
+func (f *fakeReader) GetLight(context.Context, string) (wyzectl.LightInfo, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.light == nil {
+		return wyzectl.LightInfo{}, wyzectl.ErrNoLight
+	}
+	return *f.light, nil
+}
+
+func (f *fakeReader) GetNightTrigger(context.Context, string) (wyzectl.NightTrigger, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.night == "" {
+		return "", wyzectl.ErrNoNightTrigger
+	}
+	return f.night, nil
+}
+
+func (f *fakeReader) GetIRRange(context.Context, string) (wyzectl.IRRange, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.ir == "" {
+		return "", wyzectl.ErrNoIRRange
+	}
+	return f.ir, nil
 }
 
 func (f *fakeReader) GetParams(context.Context, string) (map[string]any, error) {
@@ -80,13 +111,105 @@ func TestReadParams(t *testing.T) {
 	}
 
 	// With bitrate and resolution in K10020, no K10050 read.
-	r.params = map[string]any{"3": float64(120), "4": float64(2)}
+	on := true
+	r.light = &wyzectl.LightInfo{On: &on}
+	r.params = map[string]any{"3": float64(120), "4": float64(2), "8": float64(1), "23": float64(255)}
 	r.vpHits = 0
 	if err := c.readParams(context.Background(), r, "v3"); err != nil {
 		t.Fatal(err)
 	}
 	if r.vpHits != 0 || got()["wyze/v3/bitrate"] != "120" {
 		t.Errorf("K10050 reads = %d, bitrate %q", r.vpHits, got()["wyze/v3/bitrate"])
+	}
+	g := got()
+	if g["wyze/v3/time_watermark"] != "on" || g["wyze/v3/motion_sensitivity"] != "100" || g["wyze/v3/spotlight"] != "on" {
+		t.Errorf("published %v", g)
+	}
+}
+
+func TestNightTrigger(t *testing.T) {
+	cam := camera.NewCamera(wyzeapi.CameraInfo{Name: "v3", Model: "WYZE_CAKP2JFUS", MAC: "AABB"}, "hd", true, false)
+	ctl := &fakeControl{}
+	c := testClient(cam, ctl, false)
+	got := capture(c)
+	config := c.dtopic + "/select/AABB_night_trigger/config"
+	r := &fakeReader{params: map[string]any{"2": float64(3)}}
+	c.reader = r
+
+	// A camera that does not report the setting gets no select.
+	if err := c.readParams(context.Background(), r, "v3"); err != nil {
+		t.Fatal(err)
+	}
+	c.PublishDiscovery(cam)
+	if g := got(); g[config] != "" || g["wyze/v3/night_trigger"] != "" {
+		t.Errorf("published for a camera without the setting: %v", g)
+	}
+
+	r.night = wyzectl.NightTriggerDark
+	if err := c.readParams(context.Background(), r, "v3"); err != nil {
+		t.Fatal(err)
+	}
+	if g := got(); g[config] == "" || g["wyze/v3/night_trigger"] != "dark" {
+		t.Errorf("published %v", g)
+	}
+	got = capture(c)
+	c.PublishDiscovery(cam)
+	if got()[config] == "" {
+		t.Error("discovery does not repeat the select")
+	}
+
+	c.dispatchSet("v3", "night_trigger", "dusk")
+	settle(t, c, "v3")
+	if !slices.Equal(ctl.settings, []string{"v3:night_trigger=dusk"}) || got()["wyze/v3/night_trigger"] != "dusk" {
+		t.Errorf("sent %v, published %v", ctl.settings, got())
+	}
+}
+
+func TestIRRange(t *testing.T) {
+	cam := camera.NewCamera(wyzeapi.CameraInfo{Name: "v3", Model: "WYZE_CAKP2JFUS", MAC: "AABB"}, "hd", true, false)
+	ctl := &fakeControl{}
+	c := testClient(cam, ctl, false)
+	got := capture(c)
+	config := c.dtopic + "/select/AABB_ir_range/config"
+	r := &fakeReader{params: map[string]any{"50": float64(1)}}
+	c.reader = r
+
+	// A camera with one IR group gets no select.
+	if err := c.readParams(context.Background(), r, "v3"); err != nil {
+		t.Fatal(err)
+	}
+	c.PublishDiscovery(cam)
+	if _, ok := got()[config]; ok {
+		t.Error("select published for a camera with one IR group")
+	}
+
+	// The first report publishes the select, and discovery repeats it.
+	// Param 50 reads off with near on; irled is on.
+	r.ir, r.params = wyzectl.IRRangeNear, map[string]any{"50": float64(2)}
+	if err := c.readParams(context.Background(), r, "v3"); err != nil {
+		t.Fatal(err)
+	}
+	if g := got(); g[config] == "" || g["wyze/v3/ir_range"] != "near" || g["wyze/v3/irled"] != "1" {
+		t.Errorf("published %v", g)
+	}
+	got = capture(c)
+	c.PublishDiscovery(cam)
+	if got()[config] == "" {
+		t.Error("discovery does not repeat the select")
+	}
+
+	// A command reads the camera again, so irled follows.
+	r.mu.Lock()
+	r.ir, r.params = wyzectl.IRRangeOff, map[string]any{"50": float64(2)}
+	r.mu.Unlock()
+	c.dispatchSet("v3", "ir_range", "off")
+	settle(t, c, "v3") // the command
+	settle(t, c, "v3") // the read that it queued
+	if !slices.Equal(ctl.settings, []string{"v3:ir_range=off"}) {
+		t.Errorf("sent %v", ctl.settings)
+	}
+	if g := got(); g["wyze/v3/ir_range"] != "off" || g["wyze/v3/irled"] != "2" {
+		t.Errorf("published %v", g)
 	}
 }
 

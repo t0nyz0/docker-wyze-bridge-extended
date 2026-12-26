@@ -39,6 +39,7 @@ func (f *fakeLake) Action(action string, _ any) error {
 	f.actions = append(f.actions, action)
 	return f.actionErr
 }
+func (f *fakeLake) SetProperty(string, any) error { return nil }
 func (f *fakeLake) Run(ctx context.Context) error { return f.run(ctx) }
 func (f *fakeLake) Close()                        { close(f.closed) }
 
@@ -220,8 +221,8 @@ func TestBulbSirenHTTP(t *testing.T) {
 		}
 	}
 	f := &fakeLake{}
-	old := srv.LakeRemote().Attach("bulb", &fakeLake{})
-	detach := srv.LakeRemote().Attach("bulb", f)
+	old := srv.LakeRemote().Attach("bulb", &fakeLake{}, true)
+	detach := srv.LakeRemote().Attach("bulb", f, true)
 	old()
 	post("alarm", "on", true, 403)
 	srv.cfg.SirenEnabled = true

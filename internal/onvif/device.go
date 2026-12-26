@@ -25,10 +25,9 @@ type device struct {
 	own  *http.Server // own port listener; guarded by srv.mu
 	want int          // own port asked for; guarded by srv.mu
 
-	mu        sync.Mutex
-	cam       Camera
-	port      int // own port; 0 means the shared port
-	moveTimer *time.Timer
+	mu   sync.Mutex
+	cam  Camera
+	port int // own port; 0 means the shared port
 }
 
 func (d *device) setPort(p int) {
@@ -113,17 +112,18 @@ func (d *device) dispatch(r *http.Request, op *node) (string, *soapFault) {
 	return "", faultNotSupported(op.name.Local)
 }
 
-// host is the address to put in URIs: HostIP, else the host the client
-// dialed, else the local address of the connection.
+// host is the address to put in URIs: the host the client dialed, else
+// HostIP, else the local address of the connection. HostIP can be a public
+// name for remote viewers, which a client on the LAN may not reach.
 func (d *device) host(r *http.Request) string {
-	if h := d.srv.cfg.HostIP; h != "" {
-		return h
-	}
 	if h, _, err := net.SplitHostPort(r.Host); err == nil && h != "" {
 		return h
 	}
 	if r.Host != "" && !strings.Contains(r.Host, ":") {
 		return r.Host
+	}
+	if h := d.srv.cfg.HostIP; h != "" {
+		return h
 	}
 	return localIP(r)
 }
