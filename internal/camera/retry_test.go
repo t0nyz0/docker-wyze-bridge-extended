@@ -10,6 +10,7 @@ import (
 	"github.com/rs/zerolog"
 
 	"github.com/IDisposable/docker-wyze-bridge/internal/go2rtcmgr"
+	"github.com/IDisposable/docker-wyze-bridge/internal/wyzeapi"
 )
 
 // The other half of Driveway's twelve hours: once the failed dial is
@@ -67,6 +68,25 @@ func TestRetryIfStalled_UnhealedConnectErrorRestarts(t *testing.T) {
 	}
 	if n := puts(); n != 1 {
 		t.Errorf("go2rtc PUTs = %d, want 1", n)
+	}
+}
+
+func TestRetryIfStalled_AbsentCameraRetriesOnlyWithRemote(t *testing.T) {
+	for _, remote := range []bool{false, true} {
+		wyzeapi.TUTKRemote.Store(remote)
+		t.Cleanup(func() { wyzeapi.TUTKRemote.Store(false) })
+		mgr, cam, _ := newRetryMgr(t)
+		now := time.Now()
+		cam.mu.Lock()
+		cam.lanMisses = lanAbsentAfter
+		cam.mu.Unlock()
+		cam.recordError("wyze: connect failed: discovery timeout", now)
+
+		mgr.retryIfStalled(cam, false, 0, now)
+
+		if _, _, restart := cam.retryState(); restart.IsZero() == remote {
+			t.Errorf("remote=%v: restarted = %v", remote, !restart.IsZero())
+		}
 	}
 }
 

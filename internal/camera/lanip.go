@@ -57,9 +57,10 @@ func (m *Manager) lanResolver() LANResolver {
 const dozeWindow = 30 * time.Minute
 
 // lanDialed reports whether a protocol reaches the camera at its LAN
-// address: go2rtc dials TUTK cameras, gwell-proxy dials Gwell P2P ones.
+// address: go2rtc dials TUTK cameras, gwell-proxy dials Gwell P2P ones. An
+// RTSP camera takes its commands over TUTK.
 func lanDialed(protocol string) bool {
-	return protocol == "tutk" || protocol == "gwell"
+	return protocol == "tutk" || protocol == "gwell" || protocol == "rtsp"
 }
 
 // reRegister adds the stream to go2rtc again so the next dial uses the
@@ -82,13 +83,19 @@ func (m *Manager) reRegister(ctx context.Context, go2rtc *go2rtcmgr.APIClient, c
 // camera exactly as it was: the last verified override if there is
 // one, otherwise the cloud IP — never worse than the old behavior.
 func (m *Manager) resolveLanIP(ctx context.Context, cam *Camera) bool {
+	return m.resolveLan(ctx, cam, false)
+}
+
+// resolveLan is resolveLanIP; now sweeps although the camera's last
+// sweeps missed.
+func (m *Manager) resolveLan(ctx context.Context, cam *Camera, now bool) bool {
 	r := m.lanResolver()
 	if r == nil {
 		return false
 	}
 	cloud, resolved := cam.LanIPs()
 	info := cam.GetInfo()
-	if pin := cam.PinnedIP(); pin != "" {
+	if pin := cam.fixedIP(); pin != "" {
 		// The operator said where the camera is; the ladder stays out
 		// of it. One probe just keeps the "verified" line honest, and a
 		// camera that doesn't answer at its pin isn't counted as absent
@@ -111,6 +118,8 @@ func (m *Manager) resolveLanIP(ctx context.Context, cam *Camera) bool {
 		CloudIP: cloud,
 		LastIP:  resolved,
 		NoSweep: cam.heardWithin(dozeWindow, time.Now()),
+
+		SkipBackoff: now,
 	})
 	log := m.log.With().
 		Str("cam", cam.Name()).
@@ -181,7 +190,7 @@ func (m *Manager) RecheckLanIPs(ctx context.Context) {
 	m.mu.RLock()
 	var cams []*Camera
 	for _, c := range m.cameras {
-		if c.GetState() != StateStreaming || c.PinnedIP() != "" {
+		if c.GetState() != StateStreaming || c.fixedIP() != "" {
 			continue
 		}
 		if _, protocol := m.streamSourceFor(c); !lanDialed(protocol) {
