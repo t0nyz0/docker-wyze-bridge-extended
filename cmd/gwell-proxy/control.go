@@ -22,11 +22,12 @@ var errControlOpenPanic = errors.New("control session open panicked")
 // once a video handshake starts. See DOCS/DESIGN.md 4.4.
 const (
 	ctlMaxAge = 60 * time.Second
-	// The server gives a session no device list when it opens within
-	// about 15 s of the account's previous handshake.
-	ctlHandshakeGap = 18 * time.Second
-	ctlCloseGap     = 12 * time.Second
-	ctlOpenTimeout  = 10 * time.Second
+	// The server gives a session no device list when it opens too soon
+	// after the account's previous handshake: refused after 18.0 s, never
+	// refused after 22.5 s.
+	handshakeGap   = 23 * time.Second
+	ctlCloseGap    = 12 * time.Second
+	ctlOpenTimeout = 10 * time.Second
 
 	ctlReadWait       = 8 * time.Second
 	ctlWriteWait      = 6 * time.Second
@@ -35,7 +36,7 @@ const (
 
 // Variables so tests can shorten them.
 var (
-	ctlIdle          = 20 * time.Second
+	ctlIdle          = 45 * time.Second // someone who changes one setting often changes the next
 	ctlConfirmDelay  = 3 * time.Second
 	ctlConfirmWindow = 15 * time.Second
 )
@@ -44,7 +45,7 @@ var (
 type controlConn interface {
 	Device(name string) (uint64, error)
 	ReadProWritable(ctx context.Context, tid uint64) ([]byte, error)
-	WriteNightView(ctx context.Context, tid uint64, value int) error
+	Write(ctx context.Context, tid uint64, s gwell.Setting, value int) error
 	Done() <-chan struct{}
 	Close()
 }
@@ -74,15 +75,43 @@ func (c *handshakeClock) closed(t time.Time) {
 	c.mu.Unlock()
 }
 
-// readyAt is the first time a control handshake can start.
-func (c *handshakeClock) readyAt() time.Time {
+// videoReadyAt is the first time a video handshake can start.
+func (c *handshakeClock) videoReadyAt() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	t := c.last.Add(ctlHandshakeGap)
+	return c.last.Add(handshakeGap)
+}
+
+// controlReadyAt is the first time a control handshake can start.
+func (c *handshakeClock) controlReadyAt() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	t := c.last.Add(handshakeGap)
 	if u := c.lastClose.Add(ctlCloseGap); u.After(t) {
 		t = u
 	}
 	return t
+}
+
+// lockHandshake waits until readyAt and takes connectMu. It returns
+// false, without the lock, when done closes first.
+func lockHandshake(name string, readyAt func() time.Time, done <-chan struct{}) bool {
+	for {
+		if wait := time.Until(readyAt()); wait > 0 {
+			log.Printf("[%s] waiting %s to space handshakes", name, wait.Round(time.Second))
+			select {
+			case <-done:
+				return false
+			case <-time.After(wait):
+			}
+		}
+		connectMu.Lock()
+		// Another handshake can start during the wait.
+		if time.Until(readyAt()) <= 0 {
+			return true
+		}
+		connectMu.Unlock()
+	}
 }
 
 type controlBroker struct {
@@ -118,26 +147,13 @@ func openControl(client *wyzeShimClient) func(ctx context.Context, camID string)
 			return nil, fmt.Errorf("parse token: %w", err)
 		}
 		if _, server, _ := getSharedState(); server == "" {
-			if err := refreshDiscovery(client, camID, false); err != nil {
-				return nil, fmt.Errorf("discovery: %w", err)
+			if err := refreshDiscovery(client, camID, ctx.Done()); err != nil {
+				return nil, fmt.Errorf("find P2P server: %w", err)
 			}
-			handshakes.started(time.Now())
 		}
 		_, server, _ := getSharedState()
-		for {
-			if wait := time.Until(handshakes.readyAt()); wait > 0 {
-				log.Printf("[control] waiting %s to space handshakes", wait.Round(time.Second))
-				select {
-				case <-ctx.Done():
-					return nil, ctx.Err()
-				case <-time.After(wait):
-				}
-			}
-			connectMu.Lock()
-			if time.Until(handshakes.readyAt()) <= 0 {
-				break
-			}
-			connectMu.Unlock()
+		if !lockHandshake("control", handshakes.controlReadyAt, ctx.Done()) {
+			return nil, ctx.Err()
 		}
 		defer connectMu.Unlock()
 		handshakes.started(time.Now())
@@ -246,7 +262,15 @@ func (b *controlBroker) acquire(ctx context.Context, camID string) (controlConn,
 		// request waits on it.
 		var s controlConn
 		err := errControlOpenPanic
-		safe.Call("control open", func() { s, err = b.open(ctx, camID) })
+		safe.Call("control open", func() {
+			s, err = b.open(ctx, camID)
+			if errors.Is(err, gwell.ErrNoDeviceList) && ctx.Err() == nil {
+				// The handshake came too soon after another one. open
+				// waits for the spacing again.
+				log.Printf("[control] no device list, trying the handshake again")
+				s, err = b.open(ctx, camID)
+			}
+		})
 		b.mu.Lock()
 		b.opening = nil
 		close(done)
@@ -362,41 +386,41 @@ func (b *controlBroker) NightView(ctx context.Context, camID string) (int, error
 	if err != nil {
 		return 0, err
 	}
-	return gwell.NightView(js)
+	return gwell.NightViewMode.Read(js)
 }
 
-// nightViewResult is the outcome of SetNightView.
-type nightViewResult struct {
+// setResult is the outcome of Set.
+type setResult struct {
 	Before int `json:"before"`
 	Target int `json:"target"`
 	Value  int `json:"value"`
 }
 
-// SetNightView puts mode (0 auto, 1 off, 2 on) on the first lenses
-// lenses and waits until a read shows it. The camera shows a new value
-// about 10 s after the write.
-func (b *controlBroker) SetNightView(ctx context.Context, camID string, lenses, mode int) (nightViewResult, error) {
-	var res nightViewResult
+// Set writes the value that next makes from the camera's current one, and
+// waits until a read shows it. The camera shows a new value about 10 s after
+// the write. A camera without the setting gets no write.
+func (b *controlBroker) Set(ctx context.Context, camID string, setting gwell.Setting, next func(before int) int) (setResult, error) {
+	var res setResult
 	err := b.do(ctx, camID, func(s controlConn, tid uint64) error {
 		js, err := readWithin(ctx, s, tid, ctlReadWait)
 		if err != nil {
 			return err
 		}
-		if res.Before, err = gwell.NightView(js); err != nil {
+		if res.Before, err = setting.Read(js); err != nil {
 			return err
 		}
-		res.Target = gwell.SetLensModes(res.Before, lenses, mode)
+		res.Target = next(res.Before)
 		res.Value = res.Before
 		if res.Target == res.Before {
 			return nil
 		}
 		wctx, cancel := context.WithTimeout(ctx, ctlWriteWait)
-		err = s.WriteNightView(wctx, tid, res.Target)
+		err = s.Write(wctx, tid, setting, res.Target)
 		cancel()
 		if err != nil {
 			return err
 		}
-		log.Printf("[%s] night view %#04x written, was %#04x", camID, res.Target, res.Before)
+		log.Printf("[%s] %s %#04x written, was %#04x", camID, setting, res.Target, res.Before)
 		end := b.now().Add(ctlConfirmWindow)
 		for b.now().Before(end) {
 			select {
@@ -411,7 +435,7 @@ func (b *controlBroker) SetNightView(ctx context.Context, camID string, lenses, 
 			if err != nil {
 				continue
 			}
-			if v, err := gwell.NightView(js); err == nil {
+			if v, err := setting.Read(js); err == nil {
 				res.Value = v
 				if v == res.Target {
 					return nil

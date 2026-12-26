@@ -12,7 +12,7 @@ It carries Wyze Gwell/IoTVideo P2P protocol code that the sidecar at
 - **Upstream module path:** `github.com/wlatic/wyze-gwell-bridge/wyze-p2p` (note: the module path does not match the repo name)
 - **Pinned commit:** `9c1b99f8b6e4e4aea17a19a3cd7d2d169dda6e45`
 - **Commit date:** 2026-02-25
-- **License:** GPL (see LICENSE file in this directory)
+- **License:** MIT, from the upstream README. Upstream has no LICENSE file.
 - **Vendored on:** 2026-04-17
 
 ## What lives here
@@ -88,6 +88,7 @@ the package references nothing across module paths.
      session. Otherwise, when the named device is not in
      InitInfoResp, `initInfo` fails. Upstream falls back to
      `devices[0]`, which streams a different camera.
+     An empty list gives `ErrNoDeviceList`.
    When rebasing, re-apply both.
 
 7. **Settings control (our files, not in upstream).**
