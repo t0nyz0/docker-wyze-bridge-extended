@@ -1,0 +1,2100 @@
+diff --git a/internal/wyze/control.go b/internal/wyze/control.go
+index 1ef1cf5..162d411 100644
+--- a/internal/wyze/control.go
++++ b/internal/wyze/control.go
+@@ -6,6 +6,7 @@ import (
+ 	"fmt"
+ 	"net/http"
+ 	"net/url"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -29,6 +30,10 @@ type controller interface {
+ 	RotateByAction(dir, speed byte) error
+ 	RotateByDegree(h, v int16, s byte) error
+ 	SetPTZPosition(v byte, h uint16) error
++	GetIRGroups() (*wyze.IRGroups, error)
++	SetIRGroups(far, near bool) error
++	GetNightTrigger() (byte, error)
++	SetNightTrigger(v byte) error
+ 	ResetRotation() error
+ 	GetPTZPosition() (byte, uint16, error)
+ 	SetCruise(on bool) error
+@@ -42,6 +47,7 @@ type controller interface {
+ 	SetFPS(fps int) error
+ 	GetParams(ids []byte) (json.RawMessage, error)
+ 	GetVideoParam() (*wyze.VideoParam, error)
++	pictureController
+ }
+ 
+ type controlSpec struct {
+@@ -53,7 +59,9 @@ type controlSpec struct {
+ var controlEndpoints = []controlSpec{
+ 	{"spotlight", "POST", handlePOSTSpotlight},
+ 	{"ir_led", "POST", handlePOSTIRLED},
++	{"ir_groups", "*", handleIRGroups},
+ 	{"night_vision", "POST", handlePOSTNightVision},
++	{"night_trigger", "*", handleNightTrigger},
+ 	{"siren", "POST", handlePOSTSiren},
+ 	{"hor_flip", "POST", handlePOSTHFlip},
+ 	{"ver_flip", "POST", handlePOSTVFlip},
+@@ -76,7 +84,7 @@ var controlEndpoints = []controlSpec{
+ }
+ 
+ func registerControlEndpoints() {
+-	for _, spec := range controlEndpoints {
++	for _, spec := range slices.Concat(controlEndpoints, pictureEndpoints) {
+ 		api.HandleFunc("api/wyze/"+spec.name, withWake(spec.method, spec.handler))
+ 	}
+ }
+@@ -263,6 +271,45 @@ func handlePOSTIRLED(w http.ResponseWriter, r *http.Request) {
+ 	runControl(w, ctrl.SetIRLED(body.Mode))
+ }
+ 
++// handleIRGroups reads or switches the far and near IR LEDs:
++// {"far":bool,"near":bool}. Both keys are required in a POST.
++func handleIRGroups(w http.ResponseWriter, r *http.Request) {
++	if r.Method == "GET" {
++		ctrl, ok := getPreamble(w, r)
++		if !ok {
++			return
++		}
++		groups, err := ctrl.GetIRGroups()
++		if err != nil {
++			http.Error(w, err.Error(), errorStatus(err))
++			return
++		}
++		api.ResponseJSON(w, groups)
++		return
++	}
++	if r.Method != "POST" {
++		w.Header().Set("Allow", "GET, POST")
++		http.Error(w, "GET or POST required", http.StatusMethodNotAllowed)
++		return
++	}
++	ctrl, ok := controlPreamble(w, r)
++	if !ok {
++		return
++	}
++	var body struct {
++		Far  *bool `json:"far"`
++		Near *bool `json:"near"`
++	}
++	if !decodeBody(w, r, &body) {
++		return
++	}
++	if body.Far == nil || body.Near == nil {
++		http.Error(w, `"far" and "near" required`, http.StatusBadRequest)
++		return
++	}
++	runControl(w, ctrl.SetIRGroups(*body.Far, *body.Near))
++}
++
+ func handlePOSTNightVision(w http.ResponseWriter, r *http.Request) {
+ 	ctrl, ok := controlPreamble(w, r)
+ 	if !ok {
+@@ -275,6 +322,52 @@ func handlePOSTNightVision(w http.ResponseWriter, r *http.Request) {
+ 	runControl(w, ctrl.SetNightVision(body.Mode))
+ }
+ 
++// handleNightTrigger reads or selects when automatic night vision switches on:
++// {"trigger":"dusk"} or {"trigger":"dark"}.
++func handleNightTrigger(w http.ResponseWriter, r *http.Request) {
++	type trigger struct {
++		Trigger string `json:"trigger"`
++	}
++	if r.Method == "GET" {
++		ctrl, ok := getPreamble(w, r)
++		if !ok {
++			return
++		}
++		v, err := ctrl.GetNightTrigger()
++		if err != nil {
++			http.Error(w, err.Error(), errorStatus(err))
++			return
++		}
++		name := "dusk"
++		if v == wyze.NightTriggerDark {
++			name = "dark"
++		}
++		api.ResponseJSON(w, trigger{name})
++		return
++	}
++	if r.Method != "POST" {
++		w.Header().Set("Allow", "GET, POST")
++		http.Error(w, "GET or POST required", http.StatusMethodNotAllowed)
++		return
++	}
++	ctrl, ok := controlPreamble(w, r)
++	if !ok {
++		return
++	}
++	var body trigger
++	if !decodeBody(w, r, &body) {
++		return
++	}
++	switch body.Trigger {
++	case "dusk":
++		runControl(w, ctrl.SetNightTrigger(wyze.NightTriggerDusk))
++	case "dark":
++		runControl(w, ctrl.SetNightTrigger(wyze.NightTriggerDark))
++	default:
++		http.Error(w, `"trigger" is "dusk" or "dark"`, http.StatusBadRequest)
++	}
++}
++
+ func handlePOSTSiren(w http.ResponseWriter, r *http.Request) {
+ 	ctrl, ok := controlPreamble(w, r)
+ 	if !ok {
+diff --git a/internal/wyze/control_picture.go b/internal/wyze/control_picture.go
+new file mode 100644
+index 0000000..5029cf5
+--- /dev/null
++++ b/internal/wyze/control_picture.go
+@@ -0,0 +1,92 @@
++package wyze
++
++import (
++	"net/http"
++
++	"github.com/AlexxIT/go2rtc/internal/api"
++	"github.com/AlexxIT/go2rtc/pkg/wyze"
++)
++
++// pictureController has the picture, sound and light settings.
++type pictureController interface {
++	SetTimeWatermark(on bool) error
++	SetLogoWatermark(on bool) error
++	SetRecordSound(on bool) error
++	SetSoundDetection(on bool) error
++	SetMotionSensitivity(percent int) error
++	SetSoundSensitivity(percent int) error
++	GetLight() (*wyze.LightInfo, error)
++	SetLight(info wyze.LightInfo) error
++}
++
++var pictureEndpoints = []controlSpec{
++	{"time_watermark", "POST", handleSwitch(controller.SetTimeWatermark)},
++	{"logo_watermark", "POST", handleSwitch(controller.SetLogoWatermark)},
++	{"record_sound", "POST", handleSwitch(controller.SetRecordSound)},
++	{"sound_detection", "POST", handleSwitch(controller.SetSoundDetection)},
++	{"motion_sensitivity", "POST", handlePercent(controller.SetMotionSensitivity)},
++	{"sound_sensitivity", "POST", handlePercent(controller.SetSoundSensitivity)},
++	{"light", "*", handleLight},
++}
++
++// handleSwitch serves a setting that takes {"on": bool}.
++func handleSwitch(set func(controller, bool) error) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		ctrl, ok := controlPreamble(w, r)
++		if !ok {
++			return
++		}
++		if on, ok := decodeOn(w, r); ok {
++			runControl(w, set(ctrl, on))
++		}
++	}
++}
++
++// handlePercent serves a setting that takes {"value": 1 to 100}.
++func handlePercent(set func(controller, int) error) http.HandlerFunc {
++	return func(w http.ResponseWriter, r *http.Request) {
++		ctrl, ok := controlPreamble(w, r)
++		if !ok {
++			return
++		}
++		if v, ok := decodeValue(w, r, 100); ok {
++			runControl(w, set(ctrl, v))
++		}
++	}
++}
++
++// handleLight reads the camera's own light with GET and writes the keys of
++// the body with POST: {"on": bool, "brightness": 1 to 100,
++// "flash_with_siren": bool}.
++func handleLight(w http.ResponseWriter, r *http.Request) {
++	if r.Method == "GET" {
++		ctrl, ok := getPreamble(w, r)
++		if !ok {
++			return
++		}
++		info, err := ctrl.GetLight()
++		if err != nil {
++			http.Error(w, err.Error(), errorStatus(err))
++			return
++		}
++		api.ResponseJSON(w, info)
++		return
++	}
++	ctrl, ok := controlPreamble(w, r)
++	if !ok {
++		return
++	}
++	var info wyze.LightInfo
++	if !decodeBody(w, r, &info) {
++		return
++	}
++	if info == (wyze.LightInfo{}) {
++		http.Error(w, `"on", "brightness" or "flash_with_siren" required`, http.StatusBadRequest)
++		return
++	}
++	if b := info.Brightness; b != nil && (*b < 1 || *b > 100) {
++		http.Error(w, `"brightness" outside [1,100]`, http.StatusBadRequest)
++		return
++	}
++	runControl(w, ctrl.SetLight(info))
++}
+diff --git a/internal/wyze/control_picture_test.go b/internal/wyze/control_picture_test.go
+new file mode 100644
+index 0000000..7d2ece3
+--- /dev/null
++++ b/internal/wyze/control_picture_test.go
+@@ -0,0 +1,81 @@
++package wyze
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/AlexxIT/go2rtc/internal/streams"
++	"github.com/AlexxIT/go2rtc/pkg/wyze"
++)
++
++func (f *fakeProducer) note(name string, v any) error {
++	if f.picture == nil {
++		f.picture = map[string]any{}
++	}
++	f.picture[name] = v
++	return f.ctrlErr
++}
++
++func (f *fakeProducer) SetTimeWatermark(on bool) error     { return f.note("time_watermark", on) }
++func (f *fakeProducer) SetLogoWatermark(on bool) error     { return f.note("logo_watermark", on) }
++func (f *fakeProducer) SetRecordSound(on bool) error       { return f.note("record_sound", on) }
++func (f *fakeProducer) SetSoundDetection(on bool) error    { return f.note("sound_detection", on) }
++func (f *fakeProducer) SetMotionSensitivity(v int) error   { return f.note("motion_sensitivity", v) }
++func (f *fakeProducer) SetSoundSensitivity(v int) error    { return f.note("sound_sensitivity", v) }
++func (f *fakeProducer) SetLight(info wyze.LightInfo) error { return f.note("light", *info.Brightness) }
++func (f *fakeProducer) GetLight() (*wyze.LightInfo, error) {
++	on, v := true, 60
++	return &wyze.LightInfo{On: &on, Brightness: &v}, f.ctrlErr
++}
++
++func TestPictureEndpoints(t *testing.T) {
++	bodies := map[string]struct {
++		body string
++		want any
++		bad  string
++	}{
++		"time_watermark":     {`{"on":true}`, true, `{}`},
++		"logo_watermark":     {`{"on":false}`, false, `{}`},
++		"record_sound":       {`{"on":true}`, true, `{}`},
++		"sound_detection":    {`{"on":false}`, false, `{}`},
++		"motion_sensitivity": {`{"value":100}`, 100, `{"value":101}`},
++		"sound_sensitivity":  {`{"value":1}`, 1, `{"value":0}`},
++		"light":              {`{"brightness":30}`, 30, `{"brightness":0}`},
++	}
++	for _, spec := range pictureEndpoints {
++		tt, ok := bodies[spec.name]
++		if !ok {
++			t.Errorf("%s has no test", spec.name)
++			continue
++		}
++		fake := &fakeProducer{}
++		seedStream(t, "campic", fake)
++		post := func(body string) int {
++			w := httptest.NewRecorder()
++			spec.handler(w, httptest.NewRequest("POST", "/api/wyze/"+spec.name+"?src=campic", strings.NewReader(body)))
++			return w.Code
++		}
++		if code := post(tt.bad); code != http.StatusBadRequest || fake.picture != nil {
++			t.Errorf("%s %s: status %d, sent %v", spec.name, tt.bad, code, fake.picture)
++		}
++		if code := post(tt.body); code != http.StatusOK || fake.picture[spec.name] != tt.want {
++			t.Errorf("%s: status %d, sent %v, want %v", spec.name, code, fake.picture, tt.want)
++		}
++		fake.ctrlErr = wyze.ErrNotSupported
++		if code := post(tt.body); code != http.StatusNotImplemented {
++			t.Errorf("%s not supported: status %d, want 501", spec.name, code)
++		}
++		streams.Delete("campic")
++	}
++}
++
++func TestGetLight(t *testing.T) {
++	seedStream(t, "camlight", &fakeProducer{})
++	w := httptest.NewRecorder()
++	handleLight(w, httptest.NewRequest("GET", "/api/wyze/light?src=camlight", nil))
++	if got := strings.TrimSpace(w.Body.String()); w.Code != http.StatusOK || got != `{"on":true,"brightness":60}` {
++		t.Errorf("status %d body %s", w.Code, got)
++	}
++}
+diff --git a/internal/wyze/wyze_control_test.go b/internal/wyze/wyze_control_test.go
+index 9d8a1c3..3deb736 100644
+--- a/internal/wyze/wyze_control_test.go
++++ b/internal/wyze/wyze_control_test.go
+@@ -35,12 +35,18 @@ type fakeProducer struct {
+ 	bitrate   int
+ 	fps       int
+ 	paramIDs  []byte
++	ir        *wyze.IRGroups
++	night     byte
++	picture   map[string]any
+ 	ctrlErr   error
+ }
+ 
+ func (f *fakeProducer) SetSpotlight(on bool) error              { f.spotlight = &on; return nil }
+ func (f *fakeProducer) SetIRLED(byte) error                     { return nil }
++func (f *fakeProducer) GetIRGroups() (*wyze.IRGroups, error)    { return f.ir, f.ctrlErr }
+ func (f *fakeProducer) SetNightVision(byte) error               { return nil }
++func (f *fakeProducer) GetNightTrigger() (byte, error)          { return f.night, f.ctrlErr }
++func (f *fakeProducer) SetNightTrigger(v byte) error            { f.night = v; return f.ctrlErr }
+ func (f *fakeProducer) SetSiren(bool) error                     { return nil }
+ func (f *fakeProducer) SetHorizontalFlip(bool) error            { return nil }
+ func (f *fakeProducer) SetVerticalFlip(bool) error              { return nil }
+@@ -57,6 +63,10 @@ func (f *fakeProducer) SetMotionDetection(on bool) error        { f.motion = &on
+ func (f *fakeProducer) SetMotionTagging(on bool) error          { f.tagging = &on; return nil }
+ func (f *fakeProducer) SetBitrate(v int) error                  { f.bitrate = v; return f.ctrlErr }
+ func (f *fakeProducer) SetFPS(v int) error                      { f.fps = v; return f.ctrlErr }
++func (f *fakeProducer) SetIRGroups(far, near bool) error {
++	f.ir = &wyze.IRGroups{Far: far, Near: near}
++	return f.ctrlErr
++}
+ func (f *fakeProducer) GetParams(ids []byte) (json.RawMessage, error) {
+ 	f.paramIDs = ids
+ 	return json.RawMessage(`{"1":1,"5":20}`), nil
+@@ -97,6 +107,61 @@ func TestHandlePOSTSpotlight(t *testing.T) {
+ 	}
+ }
+ 
++func TestHandleIRGroups(t *testing.T) {
++	fake := &fakeProducer{}
++	seedStream(t, "ircam", fake)
++	do := func(method, body string) *httptest.ResponseRecorder {
++		w := httptest.NewRecorder()
++		handleIRGroups(w, httptest.NewRequest(method, "/api/wyze/ir_groups?src=ircam", strings.NewReader(body)))
++		return w
++	}
++	if w := do("POST", `{"far":false,"near":true}`); w.Code != http.StatusOK || *fake.ir != (wyze.IRGroups{Near: true}) {
++		t.Fatalf("POST status %d, groups %+v", w.Code, fake.ir)
++	}
++	if w := do("GET", ""); strings.TrimSpace(w.Body.String()) != `{"far":false,"near":true}` {
++		t.Fatalf("GET = %d %s", w.Code, w.Body)
++	}
++	if w := do("POST", `{"far":true}`); w.Code != http.StatusBadRequest || !fake.ir.Near {
++		t.Fatalf("POST without near = %d, groups %+v", w.Code, fake.ir)
++	}
++	if w := do("DELETE", ""); w.Code != http.StatusMethodNotAllowed {
++		t.Fatalf("DELETE = %d", w.Code)
++	}
++	fake.ctrlErr = wyze.ErrNotSupported
++	if w := do("GET", ""); w.Code != http.StatusNotImplemented {
++		t.Fatalf("not supported = %d, want 501", w.Code)
++	}
++}
++
++func TestHandleNightTrigger(t *testing.T) {
++	fake := &fakeProducer{}
++	seedStream(t, "nightcam", fake)
++	do := func(method, body string) *httptest.ResponseRecorder {
++		w := httptest.NewRecorder()
++		handleNightTrigger(w, httptest.NewRequest(method, "/api/wyze/night_trigger?src=nightcam", strings.NewReader(body)))
++		return w
++	}
++	for name, want := range map[string]byte{"dusk": 1, "dark": 2} {
++		body := `{"trigger":"` + name + `"}`
++		if w := do("POST", body); w.Code != http.StatusOK || fake.night != want {
++			t.Fatalf("POST %s = %d, sent %d, want %d", name, w.Code, fake.night, want)
++		}
++		if w := do("GET", ""); strings.TrimSpace(w.Body.String()) != body {
++			t.Fatalf("GET = %d %s, want %s", w.Code, w.Body, body)
++		}
++	}
++	if w := do("POST", `{"trigger":"noon"}`); w.Code != http.StatusBadRequest {
++		t.Fatalf("POST noon = %d", w.Code)
++	}
++	if w := do("DELETE", ""); w.Code != http.StatusMethodNotAllowed {
++		t.Fatalf("DELETE = %d", w.Code)
++	}
++	fake.ctrlErr = wyze.ErrNotSupported
++	if w := do("GET", ""); w.Code != http.StatusNotImplemented {
++		t.Fatalf("not supported = %d, want 501", w.Code)
++	}
++}
++
+ func TestHandlePOSTTakePhoto(t *testing.T) {
+ 	fake := &fakeProducer{}
+ 	seedStream(t, "cam2", fake)
+diff --git a/pkg/tutk/dtls/conn_dtls.go b/pkg/tutk/dtls/conn_dtls.go
+index f443693..656ce82 100644
+--- a/pkg/tutk/dtls/conn_dtls.go
++++ b/pkg/tutk/dtls/conn_dtls.go
+@@ -137,7 +137,9 @@ type DTLSConn struct {
+ 
+ // DialDTLS connects to the camera at host. With sweep and no port, a camera
+ // that does not answer on 32761 is swept for its own port (see sweep.go).
+-func DialDTLS(host string, port int, uid, authKey, enr string, verbose, sweep bool) (*DTLSConn, error) {
++// With remote, a camera that does not answer at host is found with the TUTK
++// servers (see remote.go).
++func DialDTLS(host string, port int, uid, authKey, enr string, verbose, sweep, remote bool) (*DTLSConn, error) {
+ 	udp, err := net.ListenUDP("udp", nil)
+ 	if err != nil {
+ 		return nil, err
+@@ -167,7 +169,7 @@ func DialDTLS(host string, port int, uid, authKey, enr string, verbose, sweep bo
+ 		rxSeqEnd:   0xffff,
+ 	}
+ 
+-	if err = c.discover(sweep); err != nil {
++	if err = c.discover(sweep, remote); err != nil {
+ 		_ = c.Close()
+ 		return nil, err
+ 	}
+@@ -706,29 +708,36 @@ func (c *DTLSConn) discovery() error {
+ 			continue
+ 		}
+ 
+-		// CC51 protocol
+-		if n >= packetSizeCC51 && string(buf[:2]) == magicCC51 {
+-			if binary.LittleEndian.Uint16(buf[4:]) == cmdDiscoCC51 {
+-				c.addr, c.isCC51, c.ticket = addr, true, binary.LittleEndian.Uint16(buf[14:])
+-				if n >= 24 {
+-					copy(c.sid, buf[16:24])
+-				}
+-				return c.discoDoneCC51()
+-			}
+-			continue
+-		}
+-
+-		// IOTC Protocol (Basis)
+-		data := tutk.ReverseTransCodeBlob(buf[:n])
+-		if len(data) >= 16 && binary.LittleEndian.Uint16(data[8:]) == cmdDiscoRes {
+-			c.addr, c.isCC51 = addr, false
+-			return c.discoDone()
++		if c.discoReply(buf[:n], addr) {
++			return c.discoFinish()
+ 		}
+ 	}
+ 
+ 	return fmt.Errorf("discovery timeout")
+ }
+ 
++// discoReply takes the address and the protocol from a discovery reply. It is
++// false for another packet.
++func (c *DTLSConn) discoReply(b []byte, addr *net.UDPAddr) bool {
++	if !isDiscoReply(b) {
++		return false
++	}
++	c.addr = addr
++	c.isCC51 = len(b) >= packetSizeCC51 && string(b[:2]) == magicCC51
++	if c.isCC51 {
++		c.ticket = binary.LittleEndian.Uint16(b[14:])
++		copy(c.sid, b[16:24])
++	}
++	return true
++}
++
++func (c *DTLSConn) discoFinish() error {
++	if c.isCC51 {
++		return c.discoDoneCC51()
++	}
++	return c.discoDone()
++}
++
+ func (c *DTLSConn) discoDone() error {
+ 	c.Write(c.msgDisco(2))
+ 	time.Sleep(100 * time.Millisecond)
+diff --git a/pkg/tutk/dtls/remote.go b/pkg/tutk/dtls/remote.go
+new file mode 100644
+index 0000000..533edc3
+--- /dev/null
++++ b/pkg/tutk/dtls/remote.go
+@@ -0,0 +1,462 @@
++package dtls
++
++import (
++	"bytes"
++	"crypto/aes"
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/ecdsa"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/x509"
++	"encoding/binary"
++	"encoding/pem"
++	"errors"
++	"fmt"
++	"math/big"
++	"net"
++	"os"
++	"sync"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/tutk"
++)
++
++// A camera on another network is found with the TUTK servers, which it stays
++// connected to. The dial has three steps, all on one socket:
++//
++//  1. A master server gives the P2P servers of the UID and their public keys.
++//  2. Each P2P server gets a key (init) and then the connect request. It
++//     sends the request to the camera, which opens its router for the address
++//     of our socket, and it gives us the camera's public and LAN address.
++//  3. The normal discovery goes to these addresses.
++//
++// The servers ask for the auth key of the camera, not for a license key. If
++// neither router accepts a direct path, the dial fails: relay is not built.
++const (
++	recordHeadSize = 12
++
++	recordMaster  = 1
++	recordInit    = 2
++	recordInitRes = 3
++	recordData    = 4
++	recordOffline = 14
++
++	cmdMasterRes  uint16 = 0x100c
++	cmdInitRes    uint16 = 0x0218
++	cmdConnectRes uint16 = 0x030d
++
++	remoteEntry   = 80  // first P2P server in the master's reply
++	remoteEntries = 108 // size of a server: sockaddr, public key, padding
++	derKeySize    = 91  // P-256 public key, PKIX DER
++
++	remoteNAT = 2 // NAT type in the connect request
++)
++
++var (
++	remoteMaster     = "us-c-master-tutk.iotcplatform.com:10240"
++	remoteMasterKey  = parseMasterKey(remoteMasterPEM)
++	remoteMasterWait = 3 * time.Second
++	remoteWait       = 8 * time.Second
++	remoteResend     = 500 * time.Millisecond
++)
++
++var errRemoteOffline = errors.New("camera is not connected to the TUTK servers")
++
++const remoteMasterPEM = `-----BEGIN PUBLIC KEY-----
++MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAn8roKGV4ukAPhiOD+Asz
++eCXWjBIycEIJplBpiDcNRzfoJLXwLXCYSYsH812HaD5NnzpH7jPh/FAORNXoBkGJ
++dnje299ddL7CXU1bCasSAes6FXI1XlLsBOzEW2IdM9DCyhWBx9EUOCgYHA6A+KmG
++msfVOXF5eNbT6Nk7fSjGrpRGj6wDuyyhrAPuLw+yMCsyoOVMlNpziBQJqcRO5xrP
++3/xHsT9f5ww/udb4+fAIlrGwv4zAkg+D2mm353G9MFoQhvd+odoa8CVrGvsetXul
++pfbMkBfvgKTj7UJRb78PJQJj9WmixJc7KDKgqJNGZ1tkMwWdFfYcZH3I3kmlu6mt
++hwIDAQAB
++-----END PUBLIC KEY-----
++`
++
++// remoteUIDs has the cameras whose last session went to a public address.
++// Their next dial starts with the servers and does not wait for the LAN.
++var (
++	remoteMu   sync.Mutex
++	remoteUIDs = map[string]bool{}
++)
++
++func isRemoteUID(uid string) bool {
++	remoteMu.Lock()
++	defer remoteMu.Unlock()
++	return remoteUIDs[uid]
++}
++
++func setRemoteUID(uid string, remote bool) {
++	remoteMu.Lock()
++	defer remoteMu.Unlock()
++	if remote {
++		remoteUIDs[uid] = true
++	} else {
++		delete(remoteUIDs, uid)
++	}
++}
++
++// p2pServer is one P2P server and our key with it.
++type p2pServer struct {
++	addr  *net.UDPAddr
++	aead  cipher.AEAD
++	iv    []byte
++	nonce uint16
++	init  []byte // init request
++	keyID uint32 // from the init reply, 0 before
++	found bool   // it gave the camera's addresses
++	gone  bool   // it does not have the camera
++}
++
++// tryRemote is discoverRemote. It remembers if the camera is on another
++// network.
++func (c *DTLSConn) tryRemote() error {
++	if c.verbose {
++		fmt.Fprintf(os.Stderr, "[DTLS] Asking the TUTK servers for the camera\n")
++	}
++	if err := c.discoverRemote(); err != nil {
++		return err
++	}
++	setRemoteUID(c.uid, !c.addr.IP.IsPrivate())
++	return nil
++}
++
++// discoverRemote finds the camera with the TUTK servers and runs discovery at
++// the addresses that they give.
++func (c *DTLSConn) discoverRemote() error {
++	if len(c.uid) != 20 {
++		return errors.New("remote: the UID is not 20 characters")
++	}
++	servers, err := c.askMaster()
++	if err != nil {
++		return err
++	}
++
++	c.sid = tutk.GenSessionID()
++	// The camera does not answer discovery that has the session ID of the
++	// connect request.
++	connectSID := tutk.GenSessionID()
++	probes := [][]byte{tutk.TransCodeBlob(c.msgDisco(1)), c.msgDiscoCC51(0, 0, false)}
++	peers := map[string]*net.UDPAddr{}
++
++	send := func() {
++		for _, s := range servers {
++			switch {
++			case s.gone:
++			case s.keyID == 0:
++				_, _ = c.conn.WriteToUDP(s.init, s.addr)
++			case !s.found:
++				_, _ = c.conn.WriteToUDP(s.msgConnect(c.uid, c.authKey, connectSID), s.addr)
++			}
++		}
++		for _, addr := range peers {
++			for _, b := range probes {
++				_, _ = c.conn.WriteToUDP(b, addr)
++			}
++		}
++	}
++
++	buf := make([]byte, 2048)
++	deadline := time.Now().Add(remoteWait)
++	next := time.Now()
++	for time.Now().Before(deadline) {
++		if !time.Now().Before(next) {
++			send()
++			next = time.Now().Add(remoteResend)
++		}
++		_ = c.conn.SetReadDeadline(next)
++		n, addr, err := c.conn.ReadFromUDP(buf)
++		if err != nil {
++			continue
++		}
++
++		if s := findServer(servers, addr); s != nil {
++			keyID, found := s.keyID, s.found
++			s.handle(buf[:n], func(peer *net.UDPAddr) {
++				if peers[peer.String()] == nil && c.verbose {
++					fmt.Fprintf(os.Stderr, "[DTLS] TUTK server %s: camera at %s\n", s.addr, peer)
++				}
++				peers[peer.String()] = peer
++			})
++			if allGone(servers) {
++				return errRemoteOffline
++			}
++			if s.keyID != keyID || s.found != found {
++				next = time.Now()
++			}
++			continue
++		}
++		if knownPeer(peers, addr) && c.discoReply(buf[:n], addr) {
++			return c.discoFinish()
++		}
++	}
++	if len(peers) == 0 {
++		return errors.New("remote: no reply from the P2P servers")
++	}
++	return errors.New("remote: the camera does not answer on a direct path")
++}
++
++func findServer(servers []*p2pServer, addr *net.UDPAddr) *p2pServer {
++	for _, s := range servers {
++		if s.addr.IP.Equal(addr.IP) && s.addr.Port == addr.Port {
++			return s
++		}
++	}
++	return nil
++}
++
++func allGone(servers []*p2pServer) bool {
++	for _, s := range servers {
++		if !s.gone {
++			return false
++		}
++	}
++	return true
++}
++
++// knownPeer compares the IP only: a router can give the camera a new port for
++// our address.
++func knownPeer(peers map[string]*net.UDPAddr, addr *net.UDPAddr) bool {
++	for _, p := range peers {
++		if p.IP.Equal(addr.IP) {
++			return true
++		}
++	}
++	return false
++}
++
++// askMaster asks the master servers for the P2P servers of the camera.
++func (c *DTLSConn) askMaster() ([]*p2pServer, error) {
++	host, port, err := net.SplitHostPort(remoteMaster)
++	if err != nil {
++		return nil, err
++	}
++	ips, err := net.LookupIP(host)
++	if err != nil {
++		return nil, fmt.Errorf("remote: %w", err)
++	}
++	var masters []*net.UDPAddr
++	for _, ip := range ips {
++		if ip.To4() != nil {
++			a, err := net.ResolveUDPAddr("udp4", net.JoinHostPort(ip.String(), port))
++			if err != nil {
++				return nil, err
++			}
++			masters = append(masters, a)
++		}
++	}
++
++	key, iv := randomBytes(16), randomBytes(12)
++	aead, err := newGCM(key)
++	if err != nil {
++		return nil, err
++	}
++	query := msgMaster(c.uid, key, iv)
++
++	buf := make([]byte, 2048)
++	deadline := time.Now().Add(remoteMasterWait)
++	for time.Now().Before(deadline) {
++		for _, a := range masters {
++			_, _ = c.conn.WriteToUDP(query, a)
++		}
++		_ = c.conn.SetReadDeadline(time.Now().Add(remoteResend))
++		for {
++			n, _, err := c.conn.ReadFromUDP(buf)
++			if err != nil {
++				break
++			}
++			msg := openRecord(aead, iv, buf[:n], recordHeadSize)
++			if len(msg) < headerSize || binary.LittleEndian.Uint16(msg[8:]) != cmdMasterRes {
++				continue
++			}
++			return c.parseServers(msg)
++		}
++	}
++	return nil, errors.New("remote: no reply from the TUTK master server")
++}
++
++func (c *DTLSConn) parseServers(msg []byte) ([]*p2pServer, error) {
++	priv, err := ecdh.P256().GenerateKey(rand.Reader)
++	if err != nil {
++		return nil, err
++	}
++	pub, err := x509.MarshalPKIXPublicKey(priv.PublicKey())
++	if err != nil {
++		return nil, err
++	}
++
++	var servers []*p2pServer
++	for ; len(msg) >= remoteEntry+remoteEntries; msg = msg[remoteEntries:] {
++		b := msg[remoteEntry:]
++		addr := parseSockaddr(b)
++		if addr == nil || binary.LittleEndian.Uint16(b) != 2 {
++			break
++		}
++		aead, err := serverGCM(priv, b[16:16+derKeySize])
++		if err != nil {
++			return nil, fmt.Errorf("remote: key of the P2P server: %w", err)
++		}
++		s := &p2pServer{addr: addr, aead: aead, iv: randomBytes(12)}
++		s.nonce = binary.LittleEndian.Uint16(randomBytes(2))
++		s.init = s.msgInit(c.uid, c.authKey, pub)
++		servers = append(servers, s)
++	}
++	if len(servers) == 0 {
++		return nil, errors.New("remote: no P2P server for this camera")
++	}
++	return servers, nil
++}
++
++// serverGCM makes the cipher for a P2P server from its public key.
++func serverGCM(priv *ecdh.PrivateKey, der []byte) (cipher.AEAD, error) {
++	k, err := x509.ParsePKIXPublicKey(der)
++	if err != nil {
++		return nil, err
++	}
++	ec, ok := k.(*ecdsa.PublicKey)
++	if !ok {
++		return nil, fmt.Errorf("unexpected key type %T", k)
++	}
++	pub, err := ec.ECDH()
++	if err != nil {
++		return nil, err
++	}
++	secret, err := priv.ECDH(pub)
++	if err != nil {
++		return nil, err
++	}
++	return newGCM(secret[:16])
++}
++
++// handle reads a record of the server and calls found for each address of the
++// camera.
++func (s *p2pServer) handle(rec []byte, found func(*net.UDPAddr)) {
++	if len(rec) < recordHeadSize || string(rec[:2]) != magicCC51 {
++		return
++	}
++	switch rec[5] {
++	case recordOffline:
++		s.gone = !s.found
++	case recordInitRes:
++		msg := openRecord(s.aead, s.iv, rec, recordHeadSize)
++		if len(msg) >= 24 && binary.LittleEndian.Uint16(msg[8:]) == cmdInitRes &&
++			binary.LittleEndian.Uint16(msg[16:]) == s.nonce {
++			s.keyID = binary.LittleEndian.Uint32(msg[20:])
++		}
++	case recordData:
++		msg := openRecord(s.aead, s.iv, rec, recordHeadSize+4)
++		if len(msg) < 72 || binary.LittleEndian.Uint16(msg[8:]) != cmdConnectRes {
++			return
++		}
++		// The public address, then the LAN address.
++		for _, b := range [][]byte{msg[40:56], msg[56:72]} {
++			if addr := parseSockaddr(b); addr != nil {
++				s.found = true
++				found(addr)
++			}
++		}
++	}
++}
++
++// msgMaster is the request for the P2P servers of uid. It has the key and the
++// IV for the reply, and is RSA without padding.
++func msgMaster(uid string, key, iv []byte) []byte {
++	pub := remoteMasterKey
++	m := make([]byte, pub.Size())
++	copy(m, "\x04\x02\x1d\x00\x48\x00\x00\x00\x0b\x10\x18\x00")
++	copy(m[16:18], randomBytes(2))
++	copy(m[20:36], key)
++	copy(m[36:48], iv)
++	copy(m[48:68], uid)
++	copy(m[68:84], "tutk")
++	m[84] = 6
++
++	e := big.NewInt(int64(pub.E))
++	x := new(big.Int).Exp(new(big.Int).SetBytes(m), e, pub.N)
++	return append(recordHead(recordMaster, len(m)), x.FillBytes(m)...)
++}
++
++// msgInit gives the server our public key. The IV and the key are not
++// encrypted.
++func (s *p2pServer) msgInit(uid, authKey string, pub []byte) []byte {
++	m := make([]byte, 52)
++	copy(m, "\x04\x02\x1d\x00\x24\x00\x00\x00\x17\x02\x24\x00")
++	binary.LittleEndian.PutUint16(m[16:], s.nonce)
++	copy(m[20:40], uid)
++	copy(m[44:52], authKey)
++
++	b := recordHead(recordInit, len(s.iv)+len(pub)+1+len(m)+s.aead.Overhead())
++	b = append(b, s.iv...)
++	b = append(b, pub...)
++	b = append(b, 0)
++	return s.aead.Seal(b, s.iv, m, b)
++}
++
++// msgConnect asks the server to connect us to the camera.
++func (s *p2pServer) msgConnect(uid, authKey string, sid []byte) []byte {
++	m := make([]byte, 288)
++	copy(m, "\x04\x02\x1d\x00\x10\x01\x00\x00\x40\x02\x34\x00")
++	copy(m[16:36], uid)
++	copy(m[100:108], sid)
++	binary.LittleEndian.PutUint32(m[108:], remoteNAT)
++	copy(m[272:280], authKey)
++
++	b := recordHead(recordData, 4+len(m)+s.aead.Overhead())
++	b = binary.LittleEndian.AppendUint32(b, s.keyID)
++	return s.aead.Seal(b, s.iv, m, b)
++}
++
++func recordHead(typ byte, size int) []byte {
++	b := make([]byte, recordHeadSize, recordHeadSize+size)
++	copy(b, magicCC51)
++	b[4], b[5] = 2, typ
++	binary.LittleEndian.PutUint16(b[6:], uint16(size))
++	return b
++}
++
++// openRecord decrypts a record. The first head bytes are not encrypted.
++func openRecord(aead cipher.AEAD, iv, rec []byte, head int) []byte {
++	if len(rec) < head || !bytes.HasPrefix(rec, []byte(magicCC51)) {
++		return nil
++	}
++	msg, err := aead.Open(nil, iv, rec[head:], rec[:head])
++	if err != nil {
++		return nil
++	}
++	return msg
++}
++
++// parseSockaddr reads the port and the IPv4 address of a sockaddr_in. The
++// family is not checked: the servers leave it 0 for the LAN address.
++func parseSockaddr(b []byte) *net.UDPAddr {
++	port := binary.BigEndian.Uint16(b[2:])
++	ip := net.IPv4(b[4], b[5], b[6], b[7])
++	if port == 0 || ip.IsUnspecified() {
++		return nil
++	}
++	return &net.UDPAddr{IP: ip, Port: int(port)}
++}
++
++func parseMasterKey(s string) *rsa.PublicKey {
++	p, _ := pem.Decode([]byte(s))
++	k, err := x509.ParsePKIXPublicKey(p.Bytes)
++	if err != nil {
++		panic(err)
++	}
++	return k.(*rsa.PublicKey)
++}
++
++func newGCM(key []byte) (cipher.AEAD, error) {
++	b, err := aes.NewCipher(key)
++	if err != nil {
++		return nil, err
++	}
++	return cipher.NewGCM(b)
++}
++
++func randomBytes(n int) []byte {
++	b := make([]byte, n)
++	_, _ = rand.Read(b)
++	return b
++}
+diff --git a/pkg/tutk/dtls/remote_test.go b/pkg/tutk/dtls/remote_test.go
+new file mode 100644
+index 0000000..c380571
+--- /dev/null
++++ b/pkg/tutk/dtls/remote_test.go
+@@ -0,0 +1,238 @@
++package dtls
++
++import (
++	"crypto/cipher"
++	"crypto/ecdh"
++	"crypto/ecdsa"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/x509"
++	"encoding/binary"
++	"errors"
++	"math/big"
++	"net"
++	"sync"
++	"testing"
++	"time"
++)
++
++const (
++	remoteTestUID  = "ABCDEFGHIJKLMNOPQRST"
++	remoteTestAuth = "authkey8"
++)
++
++// fakeTUTK is a master server, a P2P server and a camera. The camera answers
++// discovery only after the P2P server got the connect request, and not with
++// the session ID of that request.
++type fakeTUTK struct {
++	t       *testing.T
++	offline bool
++
++	mu         sync.Mutex
++	connectSID string
++
++	p2p, cam *net.UDPConn
++	p2pKey   *ecdh.PrivateKey
++}
++
++func listenLocal(t *testing.T) *net.UDPConn {
++	t.Helper()
++	c, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { c.Close() })
++	return c
++}
++
++func serve(c *net.UDPConn, reply func([]byte) []byte) {
++	go func() {
++		buf := make([]byte, 2048)
++		for {
++			n, from, err := c.ReadFromUDP(buf)
++			if err != nil {
++				return
++			}
++			if b := reply(append([]byte(nil), buf[:n]...)); b != nil {
++				_, _ = c.WriteToUDP(b, from)
++			}
++		}
++	}()
++}
++
++func putSockaddr(b []byte, c *net.UDPConn) {
++	a := c.LocalAddr().(*net.UDPAddr)
++	b[0] = 2
++	binary.BigEndian.PutUint16(b[2:], uint16(a.Port))
++	copy(b[4:], a.IP.To4())
++}
++
++func newFakeTUTK(t *testing.T, offline bool) *fakeTUTK {
++	f := &fakeTUTK{t: t, offline: offline, p2p: listenLocal(t), cam: listenLocal(t)}
++	f.p2pKey, _ = ecdh.P256().GenerateKey(rand.Reader)
++
++	key, err := rsa.GenerateKey(rand.Reader, 2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	master := listenLocal(t)
++
++	prevAddr, prevKey, prevWait := remoteMaster, remoteMasterKey, remoteWait
++	remoteMaster, remoteMasterKey, remoteWait = master.LocalAddr().String(), &key.PublicKey, 2*time.Second
++	t.Cleanup(func() {
++		remoteMaster, remoteMasterKey, remoteWait = prevAddr, prevKey, prevWait
++		setRemoteUID(remoteTestUID, false)
++	})
++
++	serve(master, func(b []byte) []byte { return f.master(key, b) })
++	serve(f.p2p, f.server())
++	serve(f.cam, f.camera)
++	return f
++}
++
++func (f *fakeTUTK) master(key *rsa.PrivateKey, b []byte) []byte {
++	x := new(big.Int).Exp(new(big.Int).SetBytes(b[recordHeadSize:]), key.D, key.N)
++	m := x.FillBytes(make([]byte, key.Size()))
++	if string(m[48:68]) != remoteTestUID {
++		f.t.Errorf("master: UID %q", m[48:68])
++		return nil
++	}
++	aead, _ := newGCM(m[20:36])
++
++	res := make([]byte, remoteEntry+remoteEntries+18)
++	binary.LittleEndian.PutUint16(res[8:], cmdMasterRes)
++	putSockaddr(res[remoteEntry:], f.p2p)
++	der, _ := x509.MarshalPKIXPublicKey(f.p2pKey.PublicKey())
++	copy(res[remoteEntry+16:], der)
++
++	head := recordHead(recordMaster, len(res)+aead.Overhead())
++	return aead.Seal(head, m[36:48], res, head)
++}
++
++func (f *fakeTUTK) server() func([]byte) []byte {
++	const keyID = 0x1234
++	var aead cipher.AEAD
++	var iv []byte
++
++	return func(b []byte) []byte {
++		if f.offline {
++			return append(recordHead(recordOffline, 28), make([]byte, 28)...)
++		}
++		switch b[5] {
++		case recordInit:
++			const clear = recordHeadSize + 12 + derKeySize + 1
++			iv = b[12:24]
++			k, err := x509.ParsePKIXPublicKey(b[24 : 24+derKeySize])
++			if err != nil {
++				f.t.Error(err)
++				return nil
++			}
++			pub, _ := k.(*ecdsa.PublicKey).ECDH()
++			secret, _ := f.p2pKey.ECDH(pub)
++			aead, _ = newGCM(secret[:16])
++			m := openRecord(aead, iv, b, clear)
++			if len(m) != 52 || string(m[20:40]) != remoteTestUID || string(m[44:]) != remoteTestAuth {
++				f.t.Errorf("init request: %x", m)
++				return nil
++			}
++			res := make([]byte, 72)
++			binary.LittleEndian.PutUint16(res[8:], cmdInitRes)
++			copy(res[16:18], m[16:18])
++			binary.LittleEndian.PutUint32(res[20:], keyID)
++			head := recordHead(recordInitRes, len(res)+aead.Overhead())
++			return aead.Seal(head, iv, res, head)
++
++		case recordData:
++			m := openRecord(aead, iv, b, recordHeadSize+4)
++			if len(m) != 288 || binary.LittleEndian.Uint32(b[12:]) != keyID || string(m[272:280]) != remoteTestAuth {
++				f.t.Errorf("connect request: %x", m)
++				return nil
++			}
++			f.mu.Lock()
++			f.connectSID = string(m[100:108])
++			f.mu.Unlock()
++
++			res := make([]byte, 312)
++			binary.LittleEndian.PutUint16(res[8:], cmdConnectRes)
++			putSockaddr(res[40:], f.cam)
++			head := recordHead(recordData, 4+len(res)+aead.Overhead())
++			head = binary.LittleEndian.AppendUint32(head, keyID)
++			return aead.Seal(head, iv, res, head)
++		}
++		return nil
++	}
++}
++
++func (f *fakeTUTK) camera(b []byte) []byte {
++	if len(b) != packetSizeCC51 || string(b[:2]) != magicCC51 {
++		return nil
++	}
++	f.mu.Lock()
++	defer f.mu.Unlock()
++	if f.connectSID == "" || f.connectSID == string(b[16:24]) {
++		return nil
++	}
++	binary.LittleEndian.PutUint16(b[8:], 0xFFFF)
++	b[12]++ // sequence
++	return b
++}
++
++func remoteTestConn(t *testing.T, ip net.IP) *DTLSConn {
++	return &DTLSConn{
++		conn: listenAny(t), addr: &net.UDPAddr{IP: ip, Port: deadPort(t)},
++		uid: remoteTestUID, authKey: remoteTestAuth,
++	}
++}
++
++func listenAny(t *testing.T) *net.UDPConn {
++	t.Helper()
++	c, err := net.ListenUDP("udp", nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { c.Close() })
++	return c
++}
++
++func TestDiscoverRemote(t *testing.T) {
++	f := newFakeTUTK(t, false)
++	want := f.cam.LocalAddr().(*net.UDPAddr).Port
++
++	// No LAN address: only the servers know the camera.
++	c := remoteTestConn(t, nil)
++	if err := c.discover(false, true); err != nil {
++		t.Fatal(err)
++	}
++	if got := c.remoteAddr().Port; got != want || !c.isCC51 {
++		t.Fatalf("port = %d, cc51 = %t, want %d", got, c.isCC51, want)
++	}
++
++	// The next dial does not wait for the LAN address.
++	start := time.Now()
++	c = remoteTestConn(t, net.IPv4(127, 0, 0, 1))
++	if err := c.discover(false, true); err != nil {
++		t.Fatal(err)
++	}
++	if d := time.Since(start); d > 2*time.Second {
++		t.Errorf("second dial took %s", d)
++	}
++}
++
++func TestDiscoverRemoteOffline(t *testing.T) {
++	newFakeTUTK(t, true)
++	start := time.Now()
++	err := remoteTestConn(t, nil).discover(false, true)
++	if !errors.Is(err, errRemoteOffline) {
++		t.Errorf("err = %v, want %v", err, errRemoteOffline)
++	}
++	if d := time.Since(start); d > time.Second {
++		t.Errorf("took %s", d)
++	}
++}
++
++func TestDiscoverWithoutRemote(t *testing.T) {
++	newFakeTUTK(t, false)
++	if err := remoteTestConn(t, nil).discover(false, false); !errors.Is(err, errNoAddress) {
++		t.Errorf("err = %v, want %v", err, errNoAddress)
++	}
++}
+diff --git a/pkg/tutk/dtls/sweep.go b/pkg/tutk/dtls/sweep.go
+index 0433141..5f87fcd 100644
+--- a/pkg/tutk/dtls/sweep.go
++++ b/pkg/tutk/dtls/sweep.go
+@@ -35,7 +35,10 @@ var (
+ // sweepFn is sweepPorts; tests replace it.
+ var sweepFn = sweepPorts
+ 
+-var errSweepBackoff = errors.New("port sweep found nothing recently")
++var (
++	errSweepBackoff = errors.New("port sweep found nothing recently")
++	errNoAddress    = errors.New("no LAN address")
++)
+ 
+ type sweepState struct {
+ 	port   int           // port the last sweep found, 0 for none
+@@ -62,6 +65,16 @@ func knownPort(key string) int {
+ 	return 0
+ }
+ 
++// rememberPort stores a port that the TUTK servers gave.
++func rememberPort(key string, port int) {
++	sweepMu.Lock()
++	defer sweepMu.Unlock()
++	if sweeps[key] == nil {
++		sweeps[key] = &sweepState{}
++	}
++	sweeps[key].port = port
++}
++
+ // forgetPort drops port for key when the camera no longer answers there.
+ func forgetPort(key string, port int) {
+ 	sweepMu.Lock()
+@@ -194,24 +207,49 @@ func isDiscoReply(b []byte) bool {
+ 
+ // discover runs discovery at c.addr. With sweep, it first tries the port a
+ // sweep found before, and sweeps for the port when c.addr does not answer.
+-func (c *DTLSConn) discover(sweep bool) error {
+-	if !sweep {
+-		return c.discovery()
++// With remote, it asks the TUTK servers when c.addr does not answer, and
++// before the sweep: they also know the port.
++func (c *DTLSConn) discover(sweep, remote bool) error {
++	lan := *c.addr
++	if remote && isRemoteUID(c.uid) {
++		if c.tryRemote() == nil {
++			return nil
++		}
++		setRemoteUID(c.uid, false)
++		c.addr = &net.UDPAddr{IP: lan.IP, Port: lan.Port, Zone: lan.Zone}
+ 	}
+-	key := sweepKey(c.addr.IP, c.uid)
+-	lan := c.addr.Port
+-	if port := knownPort(key); port != 0 {
++
++	key := sweepKey(lan.IP, c.uid)
++	if port := knownPort(key); sweep && port != 0 {
+ 		c.addr.Port = port
+ 		if c.discovery() == nil {
+ 			return nil
+ 		}
+ 		forgetPort(key, port)
+-		c.addr.Port = lan
++		c.addr.Port = lan.Port
+ 	}
+-	err := c.discovery()
+-	if err == nil {
+-		return nil
++
++	err := errNoAddress
++	if lan.IP != nil {
++		if err = c.discovery(); err == nil {
++			return nil
++		}
+ 	}
++	if remote {
++		rerr := c.tryRemote()
++		if rerr == nil {
++			if sweep && c.addr.IP.Equal(lan.IP) {
++				rememberPort(key, c.addr.Port)
++			}
++			return nil
++		}
++		err = fmt.Errorf("%w; %w", err, rerr)
++		c.addr = &lan
++	}
++	if !sweep || lan.IP == nil {
++		return err
++	}
++
+ 	probes := [][]byte{tutk.TransCodeBlob(c.msgDisco(1)), c.msgDiscoCC51(0, 0, false)}
+ 	port, serr := findPort(key, c.addr.IP, probes, c.verbose)
+ 	if serr != nil {
+diff --git a/pkg/tutk/dtls/sweep_test.go b/pkg/tutk/dtls/sweep_test.go
+index 73d7a0c..7b77e97 100644
+--- a/pkg/tutk/dtls/sweep_test.go
++++ b/pkg/tutk/dtls/sweep_test.go
+@@ -190,7 +190,7 @@ func TestDiscoverSweepsThenReusesPort(t *testing.T) {
+ 	}
+ 
+ 	c := dial()
+-	if err := c.discover(true); err != nil {
++	if err := c.discover(true, false); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if got := c.remoteAddr().Port; got != camPort {
+@@ -201,7 +201,7 @@ func TestDiscoverSweepsThenReusesPort(t *testing.T) {
+ 	// on the LAN search port.
+ 	start := time.Now()
+ 	c = dial()
+-	if err := c.discover(true); err != nil {
++	if err := c.discover(true, false); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	if got := c.remoteAddr().Port; got != camPort {
+diff --git a/pkg/wyze/client.go b/pkg/wyze/client.go
+index 4b583af..0827171 100644
+--- a/pkg/wyze/client.go
++++ b/pkg/wyze/client.go
+@@ -70,6 +70,7 @@ type Client struct {
+ 	hlType  uint32 // non-DTLS IOCtrl ctrl_type wrapping HL (URL: hltype)
+ 	noAudio bool   // URL audio=false: no audio track, no intercom
+ 	sweep   bool   // URL sweep=true: find the camera's port by a sweep
++	remote  bool   // URL remote=true: find a camera that is not on the LAN with the TUTK servers
+ 
+ 	closed  bool
+ 	closeMu sync.Mutex
+@@ -87,6 +88,9 @@ type Client struct {
+ 	paramsReadMu sync.Mutex          // queues GetParams callers (one K10020 wait at a time)
+ 	videoReadMu  sync.Mutex          // queues GetVideoParam callers (one K10050 wait at a time)
+ 	cruiseReadMu sync.Mutex          // queues GetCruisePoints callers (one K11010 wait at a time)
++	irMu         sync.Mutex          // queues GetIRGroups and SetIRGroups callers
++	nightMu      sync.Mutex          // queues GetNightTrigger and SetNightTrigger callers
++	lightMu      sync.Mutex          // queues GetLight callers
+ 	ctrlWaits    map[uint16]struct{} // opcodes with an outstanding SendControlWait
+ }
+ 
+@@ -114,6 +118,7 @@ func Dial(rawURL string) (*Client, error) {
+ 		hlType:  parseHLType(query.Get("hltype")),
+ 		noAudio: query.Get("audio") == "false",
+ 		sweep:   query.Get("sweep") == "true",
++		remote:  query.Get("remote") == "true",
+ 
+ 		parentEnr: query.Get("parent_enr"),
+ 		parentMac: query.Get("parent_mac"),
+@@ -371,7 +376,7 @@ func (c *Client) connect() error {
+ 		return nil
+ 	}
+ 
+-	conn, err := dtls.DialDTLS(host, port, c.uid, c.authKey, c.dtlsEnr(), c.verbose, c.sweep)
++	conn, err := dtls.DialDTLS(host, port, c.uid, c.authKey, c.dtlsEnr(), c.verbose, c.sweep, c.remote)
+ 	if err != nil {
+ 		return fmt.Errorf("wyze: connect failed: %w", err)
+ 	}
+diff --git a/pkg/wyze/control.go b/pkg/wyze/control.go
+index e85f0cf..3580c82 100644
+--- a/pkg/wyze/control.go
++++ b/pkg/wyze/control.go
+@@ -30,8 +30,13 @@ const (
+ 	KCmdSetNightVision = 10042 // [status:1] 1=on 2=off 3=auto
+ 
+ 	// IR LED
+-	KCmdGetIRLED = 10044
+-	KCmdSetIRLED = 10046 // [status:1] 1=850nm long-range 2=940nm short-range
++	KCmdGetIRLED = 10044 // 1=any IR LED on 2=all off
++	KCmdSetIRLED = 10046 // [status:1] 1=on 2=off, the far LEDs only
++
++	// IR groups of a camera with far and near LEDs: [count:1] + count x
++	// [id:1 state:1], id 1=far 2=near, state 1=on 2=off.
++	KCmdGetIRGroups = 10620
++	KCmdSetIRGroups = 10622
+ 
+ 	// Video params (K10052 is multiplexed — subclasses share the opcode)
+ 	KCmdGetVideoParam   = 10050
+@@ -63,9 +68,8 @@ const (
+ 	KCmdTakePhoto = 10058 // [1]
+ 
+ 	// Night mode auto-switch threshold (dusk vs dark)
+-	KCmdCheckNight             = 10620
+ 	KCmdGetAutoSwitchNightType = 10624
+-	KCmdSetAutoSwitchNightType = 10626 // [type:1] 1=Dusk 2=Dark
++	KCmdSetAutoSwitchNightType = 10626 // [type:1] 1=dusk 2=dark
+ 
+ 	// Alarm / siren — fires siren + flashing LED together
+ 	KCmdSetAlarmFlashing = 10630 // [v:1, v:1] value duplicated
+@@ -75,11 +79,16 @@ const (
+ 	KCmdGetSpotlight = 10640
+ 	KCmdSetSpotlight = 10646 // [status:1]
+ 
+-	// Integrated light (HL_CFL2, HL_BC), names from the Wyze app:
+-	// getIntegratedFloodlightInfo, setIntegratedFloodlightInfo. JSON payload.
++	// Integrated light (HL_CFL2, HL_BC): getIntegratedFloodlightInfo and
++	// setIntegratedFloodlightInfo of the mrlt8 catalog. JSON payload.
+ 	KCmdGetFloodlight = 10788
+ 	KCmdSetFloodlight = 10790
+ 
++	// Built-in light of the HL_CAM4. JSON payload; the read gives realSwitch,
++	// 1=on 2=off. The write takes temSwitch.
++	KCmdGetWhiteLight = 10820
++	KCmdSetWhiteLight = 10822
++
+ 	// RTSP switch
+ 	KCmdSetRtspSwitch = 10600 // [value:1]
+ 	KCmdGetRtspParam  = 10604
+@@ -151,7 +160,8 @@ func (c *Client) SetNightVision(mode byte) error {
+ 	return c.SendControl(KCmdSetNightVision, []byte{mode})
+ }
+ 
+-// SetIRLED picks illuminator: 1=850nm long-range, 2=940nm short-range.
++// SetIRLED switches the IR LEDs: 1=on, 2=off. The near LEDs of a camera with
++// two IR groups do not change; use SetIRGroups there.
+ func (c *Client) SetIRLED(mode byte) error {
+ 	if mode < 1 || mode > 2 {
+ 		return fmt.Errorf("wyze: ir_led mode %d outside [1,2]", mode)
+@@ -159,12 +169,120 @@ func (c *Client) SetIRLED(mode byte) error {
+ 	return c.SendControl(KCmdSetIRLED, []byte{mode})
+ }
+ 
++// IRGroups is the state of the far and near IR LEDs.
++type IRGroups struct {
++	Far  bool `json:"far"`
++	Near bool `json:"near"`
++}
++
++// optionalTimeout is short: a camera without the setting does not answer.
++const optionalTimeout = 3 * time.Second
++
++// GetIRGroups reads the far and near IR LEDs with K10620.
++func (c *Client) GetIRGroups() (*IRGroups, error) {
++	return c.irGroups(KCmdGetIRGroups, nil)
++}
++
++// SetIRGroups switches the far and near IR LEDs with K10622. The reply
++// repeats the payload.
++func (c *Client) SetIRGroups(far, near bool) error {
++	got, err := c.irGroups(KCmdSetIRGroups, []byte{2, 1, onOff(far), 2, onOff(near)})
++	if err != nil {
++		return err
++	}
++	if want := (IRGroups{Far: far, Near: near}); *got != want {
++		return fmt.Errorf("wyze: ir groups are %+v, want %+v", *got, want)
++	}
++	return nil
++}
++
++func (c *Client) irGroups(cmdID uint16, payload []byte) (*IRGroups, error) {
++	c.irMu.Lock()
++	defer c.irMu.Unlock()
++	data, err := c.SendControlWait(cmdID, cmdID+1, payload, optionalTimeout)
++	if err != nil {
++		return nil, err
++	}
++	return parseIRGroups(c.extractHL(data))
++}
++
++func parseIRGroups(hl []byte) (*IRGroups, error) {
++	_, payload, ok := tutk.ParseHL(hl)
++	if !ok || len(payload) < 1 {
++		return nil, fmt.Errorf("wyze: short ir groups response (%d bytes)", len(payload))
++	}
++	n := int(payload[0])
++	if len(payload) < 1+2*n {
++		return nil, fmt.Errorf("wyze: response has %d ir groups in %d bytes", n, len(payload))
++	}
++	states := map[byte]bool{}
++	for i := range n {
++		states[payload[1+2*i]] = payload[2+2*i] == 1
++	}
++	far, hasFar := states[1]
++	near, hasNear := states[2]
++	if !hasFar || !hasNear {
++		return nil, fmt.Errorf("%w: camera has no far and near IR LEDs", ErrNotSupported)
++	}
++	return &IRGroups{Far: far, Near: near}, nil
++}
++
++// When the auto mode of night vision switches on.
++const (
++	NightTriggerDusk byte = 1
++	NightTriggerDark byte = 2
++)
++
++// GetNightTrigger reads when automatic night vision switches on (K10624):
++// NightTriggerDusk or NightTriggerDark.
++func (c *Client) GetNightTrigger() (byte, error) {
++	c.nightMu.Lock()
++	defer c.nightMu.Unlock()
++	data, err := c.SendControlWait(KCmdGetAutoSwitchNightType, KCmdGetAutoSwitchNightType+1, nil, optionalTimeout)
++	if err != nil {
++		return 0, err
++	}
++	return parseNightTrigger(c.extractHL(data))
++}
++
++// SetNightTrigger selects when automatic night vision switches on (K10626).
++func (c *Client) SetNightTrigger(v byte) error {
++	if v != NightTriggerDusk && v != NightTriggerDark {
++		return fmt.Errorf("wyze: night trigger %d outside [1,2]", v)
++	}
++	c.nightMu.Lock()
++	defer c.nightMu.Unlock()
++	hl, err := c.SendControlWait(KCmdSetAutoSwitchNightType, KCmdSetAutoSwitchNightType+1, []byte{v}, optionalTimeout)
++	if err != nil {
++		return err
++	}
++	if _, payload, ok := tutk.ParseHL(c.extractHL(hl)); !ok || len(payload) < 1 || payload[0] != 1 {
++		return fmt.Errorf("wyze: night trigger not set, reply %x", payload)
++	}
++	return nil
++}
++
++func parseNightTrigger(hl []byte) (byte, error) {
++	_, payload, ok := tutk.ParseHL(hl)
++	if !ok || len(payload) < 1 {
++		return 0, fmt.Errorf("wyze: short night trigger response (%d bytes)", len(payload))
++	}
++	if v := payload[0]; v == NightTriggerDusk || v == NightTriggerDark {
++		return v, nil
++	}
++	return 0, fmt.Errorf("%w: night trigger is %d", ErrNotSupported, payload[0])
++}
++
+ // SetSpotlight toggles the spotlight. On=1, Off=2 on the wire. A camera with
+-// an integrated light takes K10790; it ignores K10646.
++// an integrated light takes K10790 and the HL_CAM4 takes K10822; they ignore
++// K10646.
+ func (c *Client) SetSpotlight(on bool) error {
+ 	if c.hasIntegratedLight() {
+ 		return c.SendControl(KCmdSetFloodlight, floodlightPayload(on))
+ 	}
++	if c.model == "HL_CAM4" {
++		return c.SendControl(KCmdSetWhiteLight, fmt.Appendf(nil, `{"whiteLightInfo":{"temSwitch":%d}}`, onOff(on)))
++	}
+ 	return c.SendControl(KCmdSetSpotlight, []byte{onOff(on)})
+ }
+ 
+@@ -302,7 +420,7 @@ type CruisePoint struct {
+ 	Time       byte   `json:"time"`
+ }
+ 
+-// cruisePointWait is the wait the Wyze app uses when none is given.
++// cruisePointWait is the wait when none is given.
+ const cruisePointWait = 10
+ 
+ // GetCruisePoints reads the stored cruise points with K11010.
+@@ -415,8 +533,10 @@ func (c *Client) checkVideoParamLayout(name string) error {
+ 
+ // DefaultParamIDs are the K10020 ids the old bridge read in one call:
+ // status light, night vision, bitrate, resolution, fps, hor flip, ver flip,
+-// motion detection, motion tagging, IR LED.
+-var DefaultParamIDs = []byte{1, 2, 3, 4, 5, 6, 7, 13, 21, 50}
++// motion detection, motion tagging, IR LED. The others are time watermark 8,
++// sound detection 15, motion and sound sensitivity 23 and 24 (1 to 255),
++// record sound 26, logo watermark 47.
++var DefaultParamIDs = []byte{1, 2, 3, 4, 5, 6, 7, 8, 13, 15, 21, 23, 24, 26, 47, 50}
+ 
+ // GetParams reads camera settings with K10020 [count, id...]. The camera
+ // answers with a JSON object, one key per id. Firmware 4.50.4 and 4.51-4.53
+@@ -484,7 +604,7 @@ func parseVideoParam(hl []byte) (*VideoParam, error) {
+ }
+ 
+ // flipValue is the K10052 and K10050 flip byte: 1 is the normal image,
+-// 2 is flipped (V3, V4). The Wyze app's "Rotate 180" sets both to 2.
++// 2 is flipped (V3, V4). Both at 2 turn the picture by 180 degrees.
+ func flipValue(on bool) byte {
+ 	if on {
+ 		return 2
+@@ -506,6 +626,10 @@ func (p *Producer) Control(cmdID uint16, payload []byte) error {
+ }
+ func (p *Producer) SetNightVision(mode byte) error       { return p.client.SetNightVision(mode) }
+ func (p *Producer) SetIRLED(mode byte) error             { return p.client.SetIRLED(mode) }
++func (p *Producer) GetIRGroups() (*IRGroups, error)      { return p.client.GetIRGroups() }
++func (p *Producer) SetIRGroups(far, near bool) error     { return p.client.SetIRGroups(far, near) }
++func (p *Producer) GetNightTrigger() (byte, error)       { return p.client.GetNightTrigger() }
++func (p *Producer) SetNightTrigger(v byte) error         { return p.client.SetNightTrigger(v) }
+ func (p *Producer) SetSpotlight(on bool) error           { return p.client.SetSpotlight(on) }
+ func (p *Producer) SetSiren(on bool) error               { return p.client.SetSiren(on) }
+ func (p *Producer) SetHorizontalFlip(on bool) error      { return p.client.SetHorizontalFlip(on) }
+diff --git a/pkg/wyze/control_picture.go b/pkg/wyze/control_picture.go
+new file mode 100644
+index 0000000..fea9114
+--- /dev/null
++++ b/pkg/wyze/control_picture.go
+@@ -0,0 +1,227 @@
++package wyze
++
++import (
++	"encoding/json"
++	"fmt"
++	"math"
++	"strconv"
++
++	"github.com/AlexxIT/go2rtc/pkg/tutk"
++)
++
++// Settings of the picture, the sound and the light. The K10020 id of each
++// one is in DefaultParamIDs.
++const (
++	KCmdGetSoundAlarm  = 10254
++	KCmdSetSoundAlarm  = 10256 // [value:1, sensitivity:1] sensitivity 0=no change
++	KCmdGetRecordSound = 10330
++	KCmdSetRecordSound = 10332 // [value:1] 1=on 2=off
++
++	paramMotionAlarm = 13
++	paramSoundAlarm  = 15
++)
++
++// SetTimeWatermark shows or hides the date and time in the picture.
++func (c *Client) SetTimeWatermark(on bool) error {
++	return c.SendControl(KCmdSetOSDStatus, []byte{onOff(on)})
++}
++
++// SetLogoWatermark shows or hides the logo in the picture.
++func (c *Client) SetLogoWatermark(on bool) error {
++	return c.SendControl(KCmdSetOSDLogoStatus, []byte{onOff(on)})
++}
++
++// SetRecordSound switches the sound of the recordings and the stream.
++func (c *Client) SetRecordSound(on bool) error {
++	return c.SendControl(KCmdSetRecordSound, []byte{onOff(on)})
++}
++
++// SetSoundDetection turns the camera's sound alarm on or off.
++func (c *Client) SetSoundDetection(on bool) error {
++	if err := c.checkAlarmLayout("sound detection"); err != nil {
++		return err
++	}
++	return c.SendControl(KCmdSetSoundAlarm, []byte{onOff(on), 0})
++}
++
++// SetMotionSensitivity sets the motion alarm's sensitivity, 1 to 100.
++func (c *Client) SetMotionSensitivity(percent int) error {
++	return c.setSensitivity(KCmdSetMotionAlarmNew, paramMotionAlarm, percent)
++}
++
++// SetSoundSensitivity sets the sound alarm's sensitivity, 1 to 100.
++func (c *Client) SetSoundSensitivity(percent int) error {
++	return c.setSensitivity(KCmdSetSoundAlarm, paramSoundAlarm, percent)
++}
++
++// setSensitivity writes [state, sensitivity]. The state goes in the same
++// command, so it is read first and written back.
++func (c *Client) setSensitivity(cmdID uint16, stateParam byte, percent int) error {
++	if percent < 1 || percent > 100 {
++		return fmt.Errorf("wyze: sensitivity %d outside [1,100]", percent)
++	}
++	if err := c.checkAlarmLayout("sensitivity"); err != nil {
++		return err
++	}
++	raw, err := c.GetParams([]byte{stateParam})
++	if err != nil {
++		return err
++	}
++	state, err := paramValue(raw, stateParam)
++	if err != nil {
++		return err
++	}
++	if state != 1 && state != 2 {
++		return fmt.Errorf("wyze: param %d is %d, want 1 or 2", stateParam, state)
++	}
++	return c.SendControl(cmdID, []byte{byte(state), sensitivityByte(percent)})
++}
++
++// sensitivityByte is percent on the camera's scale of 1 to 255.
++func sensitivityByte(percent int) byte {
++	return byte(max(1, percent*255/100))
++}
++
++// checkAlarmLayout refuses the models with the old alarm commands: their
++// sensitivity has another scale.
++func (c *Client) checkAlarmLayout(name string) error {
++	if c.useDoorbellResolution() {
++		return fmt.Errorf("%w: %s on %s", ErrNotSupported, name, c.model)
++	}
++	return nil
++}
++
++// paramValue reads one id of a GetParams reply. Firmware sends a number or
++// a string.
++func paramValue(raw json.RawMessage, id byte) (int, error) {
++	var params map[string]any
++	if err := json.Unmarshal(raw, &params); err != nil {
++		return 0, err
++	}
++	n, ok := jsonInt(params[strconv.Itoa(int(id))])
++	if !ok {
++		return 0, fmt.Errorf("%w: camera does not report param %d", ErrNotSupported, id)
++	}
++	return n, nil
++}
++
++func jsonInt(v any) (int, bool) {
++	switch x := v.(type) {
++	case float64:
++		return int(x), x == math.Trunc(x)
++	case string:
++		n, err := strconv.Atoi(x)
++		return n, err == nil
++	}
++	return 0, false
++}
++
++// floodlightFull is full brightness in K10788 and K10790. K10820 of the
++// HL_CAM4 counts in percent.
++const floodlightFull = 255
++
++// LightInfo is the state of a camera's own light. nil is not reported.
++type LightInfo struct {
++	On             *bool `json:"on,omitempty"`
++	Brightness     *int  `json:"brightness,omitempty"`       // 1 to 100
++	FlashWithSiren *bool `json:"flash_with_siren,omitempty"` // HL_CFL2, HL_BC
++}
++
++// GetLight reads the light of a camera with an integrated light (K10788) or
++// of an HL_CAM4 (K10820).
++func (c *Client) GetLight() (*LightInfo, error) {
++	cmd := uint16(KCmdGetFloodlight)
++	switch {
++	case c.hasIntegratedLight():
++	case c.model == "HL_CAM4":
++		cmd = KCmdGetWhiteLight
++	default:
++		return nil, fmt.Errorf("%w: light state on %s", ErrNotSupported, c.model)
++	}
++	c.lightMu.Lock()
++	defer c.lightMu.Unlock()
++	data, err := c.SendControlWait(cmd, cmd+1, nil, optionalTimeout)
++	if err != nil {
++		return nil, err
++	}
++	return parseLight(c.extractHL(data))
++}
++
++func parseLight(hl []byte) (*LightInfo, error) {
++	_, payload, ok := tutk.ParseHL(hl)
++	if !ok {
++		return nil, fmt.Errorf("wyze: light response is not an HL frame")
++	}
++	var reply struct {
++		Floodlight map[string]any `json:"floodlightInfo"`
++		WhiteLight map[string]any `json:"whiteLightInfo"`
++	}
++	if err := json.Unmarshal(payload, &reply); err != nil {
++		return nil, fmt.Errorf("wyze: light response: %w", err)
++	}
++	props, state, full := reply.Floodlight, "switch", floodlightFull
++	if props == nil {
++		props, state, full = reply.WhiteLight, "realSwitch", 100
++	}
++	info := &LightInfo{On: jsonOnOff(props[state]), FlashWithSiren: jsonOnOff(props["sirenLightFlash"])}
++	if n, ok := jsonInt(props["brightness"]); ok && n >= 1 && n <= full {
++		// Rounded down, as the Wyze app does.
++		percent := max(1, n*100/full)
++		info.Brightness = &percent
++	}
++	return info, nil
++}
++
++// jsonOnOff reads a switch: 1 is on and 2 is off.
++func jsonOnOff(v any) *bool {
++	n, ok := jsonInt(v)
++	if !ok || n < 1 || n > 2 {
++		return nil
++	}
++	on := n == 1
++	return &on
++}
++
++// SetLight writes the values of info that are not nil to a camera with an
++// integrated light.
++func (c *Client) SetLight(info LightInfo) error {
++	if !c.hasIntegratedLight() {
++		return fmt.Errorf("%w: light settings on %s", ErrNotSupported, c.model)
++	}
++	if info.On != nil {
++		if err := c.SetSpotlight(*info.On); err != nil {
++			return err
++		}
++	}
++	if b := info.Brightness; b != nil {
++		if *b < 1 || *b > 100 {
++			return fmt.Errorf("wyze: brightness %d outside [1,100]", *b)
++		}
++		// Rounded up, so that the same percent reads back.
++		if err := c.setFloodlight("brightness", (*b*floodlightFull+99)/100); err != nil {
++			return err
++		}
++	}
++	if f := info.FlashWithSiren; f != nil {
++		return c.setFloodlight("sirenLightFlash", int(onOff(*f)))
++	}
++	return nil
++}
++
++func (c *Client) setFloodlight(key string, value int) error {
++	return c.SendControl(KCmdSetFloodlight,
++		fmt.Appendf(nil, `{"floodlightInfo":{"protocolVersion":"1","%s":"%d"}}`, key, value))
++}
++
++func (p *Producer) SetTimeWatermark(on bool) error  { return p.client.SetTimeWatermark(on) }
++func (p *Producer) SetLogoWatermark(on bool) error  { return p.client.SetLogoWatermark(on) }
++func (p *Producer) SetRecordSound(on bool) error    { return p.client.SetRecordSound(on) }
++func (p *Producer) SetSoundDetection(on bool) error { return p.client.SetSoundDetection(on) }
++func (p *Producer) SetMotionSensitivity(percent int) error {
++	return p.client.SetMotionSensitivity(percent)
++}
++func (p *Producer) SetSoundSensitivity(percent int) error {
++	return p.client.SetSoundSensitivity(percent)
++}
++func (p *Producer) GetLight() (*LightInfo, error) { return p.client.GetLight() }
++func (p *Producer) SetLight(info LightInfo) error { return p.client.SetLight(info) }
+diff --git a/pkg/wyze/control_picture_test.go b/pkg/wyze/control_picture_test.go
+new file mode 100644
+index 0000000..d471cb4
+--- /dev/null
++++ b/pkg/wyze/control_picture_test.go
+@@ -0,0 +1,157 @@
++package wyze
++
++import (
++	"bytes"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"testing"
++	"time"
++
++	"github.com/AlexxIT/go2rtc/pkg/tutk"
++)
++
++// replyConn answers each wait with reply and keeps every write.
++type replyConn struct {
++	recordingConn
++	reply  []byte
++	writes [][]byte
++}
++
++func (r *replyConn) WriteIOCtrl(payload []byte) error {
++	r.writes = append(r.writes, payload)
++	return nil
++}
++
++func (r *replyConn) WriteAndWaitIOCtrl(payload []byte, _ func([]byte) bool, _ time.Duration) ([]byte, error) {
++	r.writes = append(r.writes, payload)
++	return r.reply, nil
++}
++
++func TestPicturePayloads(t *testing.T) {
++	tests := []struct {
++		name    string
++		call    func(*Client) error
++		code    uint16
++		payload []byte
++	}{
++		{"time_on", func(c *Client) error { return c.SetTimeWatermark(true) }, 10072, []byte{1}},
++		{"time_off", func(c *Client) error { return c.SetTimeWatermark(false) }, 10072, []byte{2}},
++		{"logo_off", func(c *Client) error { return c.SetLogoWatermark(false) }, 10076, []byte{2}},
++		{"record_sound_on", func(c *Client) error { return c.SetRecordSound(true) }, 10332, []byte{1}},
++		{"sound_detection_off", func(c *Client) error { return c.SetSoundDetection(false) }, 10256, []byte{2, 0}},
++	}
++	for _, tt := range tests {
++		rc := &recordingConn{}
++		if err := tt.call(&Client{conn: rc}); err != nil {
++			t.Fatalf("%s: %v", tt.name, err)
++		}
++		if code, payload, _ := tutk.ParseHL(rc.lastWrite); code != tt.code || !bytes.Equal(payload, tt.payload) {
++			t.Errorf("%s: K%d %x, want K%d %x", tt.name, code, payload, tt.code, tt.payload)
++		}
++	}
++}
++
++func TestSensitivityKeepsState(t *testing.T) {
++	// The camera's on or off state is written back with the sensitivity.
++	for _, tt := range []struct {
++		reply string
++		call  func(*Client) error
++		want  []byte
++		code  uint16
++	}{
++		{`{"13":1}`, func(c *Client) error { return c.SetMotionSensitivity(50) }, []byte{1, 127}, 10206},
++		{`{"13":"2"}`, func(c *Client) error { return c.SetMotionSensitivity(100) }, []byte{2, 255}, 10206},
++		{`{"15":1}`, func(c *Client) error { return c.SetSoundSensitivity(1) }, []byte{1, 2}, 10256},
++	} {
++		rc := &replyConn{reply: tutk.HL(KCmdCheckCameraParams+1, []byte(tt.reply))}
++		if err := tt.call(&Client{conn: rc, model: "HL_CAM4"}); err != nil {
++			t.Fatal(err)
++		}
++		if len(rc.writes) != 2 {
++			t.Fatalf("%d writes, want the read and the set", len(rc.writes))
++		}
++		if code, payload, _ := tutk.ParseHL(rc.writes[1]); code != tt.code || !bytes.Equal(payload, tt.want) {
++			t.Errorf("K%d %x, want K%d %x", code, payload, tt.code, tt.want)
++		}
++	}
++
++	rc := &replyConn{reply: tutk.HL(KCmdCheckCameraParams+1, []byte(`{}`))}
++	if err := (&Client{conn: rc}).SetMotionSensitivity(50); !errors.Is(err, ErrNotSupported) || len(rc.writes) != 1 {
++		t.Errorf("no state: err = %v after %d writes", err, len(rc.writes))
++	}
++	if err := (&Client{conn: rc, model: "WYZEDB3"}).SetMotionSensitivity(50); !errors.Is(err, ErrNotSupported) {
++		t.Errorf("WYZEDB3: %v", err)
++	}
++	if err := (&Client{conn: rc}).SetMotionSensitivity(101); err == nil {
++		t.Error("101 percent accepted")
++	}
++}
++
++func TestLight(t *testing.T) {
++	read := func(model, reply string) (string, uint16, error) {
++		rc := &replyConn{reply: tutk.HL(0, []byte(reply))}
++		info, err := (&Client{conn: rc, model: model}).GetLight()
++		if err != nil {
++			return "", 0, err
++		}
++		code, _, _ := tutk.ParseHL(rc.writes[0])
++		b, _ := json.Marshal(info)
++		return string(b), code, nil
++	}
++	for _, tt := range []struct {
++		model, reply, want string
++		code               uint16
++	}{
++		{"HL_CFL2", `{"floodlightInfo":{"switch":"1","brightness":"204","sirenLightFlash":"2"}}`,
++			`{"on":true,"brightness":80,"flash_with_siren":false}`, 10788},
++		// The K10788 level is 1 to 255; the Wyze app shows 78 as 30% and
++		// 100 as 39%.
++		{"HL_BC", `{"floodlightInfo":{"brightness":"78"}}`, `{"brightness":30}`, 10788},
++		{"HL_BC", `{"floodlightInfo":{"brightness":"100"}}`, `{"brightness":39}`, 10788},
++		{"HL_BC", `{"floodlightInfo":{"brightness":"255"}}`, `{"brightness":100}`, 10788},
++		{"HL_BC", `{"floodlightInfo":{"brightness":"1"}}`, `{"brightness":1}`, 10788},
++		{"HL_BC", `{"floodlightInfo":{"brightness":"0"}}`, `{}`, 10788},
++		{"HL_BC", `{"floodlightInfo":{"brightness":"256"}}`, `{}`, 10788},
++		{"HL_CAM4", `{"whiteLightInfo":{"realSwitch":2,"brightness":50}}`, `{"on":false,"brightness":50}`, 10820},
++		{"HL_BC", `{}`, `{}`, 10788},
++	} {
++		got, code, err := read(tt.model, tt.reply)
++		if err != nil || got != tt.want || code != tt.code {
++			t.Errorf("%s: %s K%d %v, want %s K%d", tt.model, got, code, err, tt.want, tt.code)
++		}
++	}
++	if _, _, err := read("HL_PAN3", `{}`); !errors.Is(err, ErrNotSupported) {
++		t.Errorf("HL_PAN3: %v", err)
++	}
++
++	// Every percent that is set reads back as itself.
++	for percent := 1; percent <= 100; percent++ {
++		rc := &replyConn{}
++		if err := (&Client{conn: rc, model: "HL_BC"}).SetLight(LightInfo{Brightness: &percent}); err != nil {
++			t.Fatal(err)
++		}
++		_, payload, _ := tutk.ParseHL(rc.writes[0])
++		want := fmt.Sprintf(`{"brightness":%d}`, percent)
++		if got, _, err := read("HL_BC", string(payload)); err != nil || got != want {
++			t.Errorf("set %d%%: wrote %s, read back %s %v", percent, payload, got, err)
++		}
++	}
++
++	bright, flash := 40, true
++	rc := &replyConn{}
++	if err := (&Client{conn: rc, model: "HL_BC"}).SetLight(LightInfo{Brightness: &bright, FlashWithSiren: &flash}); err != nil {
++		t.Fatal(err)
++	}
++	for i, want := range []string{
++		`{"floodlightInfo":{"protocolVersion":"1","brightness":"102"}}`,
++		`{"floodlightInfo":{"protocolVersion":"1","sirenLightFlash":"1"}}`,
++	} {
++		if code, payload, _ := tutk.ParseHL(rc.writes[i]); code != KCmdSetFloodlight || string(payload) != want {
++			t.Errorf("write %d: K%d %s, want %s", i, code, payload, want)
++		}
++	}
++	if err := (&Client{conn: rc, model: "HL_CAM4"}).SetLight(LightInfo{Brightness: &bright}); !errors.Is(err, ErrNotSupported) {
++		t.Errorf("HL_CAM4 brightness: %v", err)
++	}
++}
+diff --git a/pkg/wyze/control_test.go b/pkg/wyze/control_test.go
+index 406d371..7bb9fa0 100644
+--- a/pkg/wyze/control_test.go
++++ b/pkg/wyze/control_test.go
+@@ -173,6 +173,23 @@ func TestSpotlightIntegratedLight(t *testing.T) {
+ 	}
+ }
+ 
++func TestSpotlightV4(t *testing.T) {
++	for on, want := range map[bool]string{
++		true:  `{"whiteLightInfo":{"temSwitch":1}}`,
++		false: `{"whiteLightInfo":{"temSwitch":2}}`,
++	} {
++		rc := &recordingConn{}
++		c := &Client{conn: rc, model: "HL_CAM4"}
++		if err := c.SetSpotlight(on); err != nil {
++			t.Fatal(err)
++		}
++		code, payload, _ := tutk.ParseHL(rc.lastWrite)
++		if code != KCmdSetWhiteLight || string(payload) != want {
++			t.Errorf("on=%v: code %d payload %s, want %d %s", on, code, payload, KCmdSetWhiteLight, want)
++		}
++	}
++}
++
+ func TestMotionDetectionOldModels(t *testing.T) {
+ 	for _, model := range []string{"WYZEDB3", "WVOD1", "HL_WCO2", "WYZEC1"} {
+ 		rc := &recordingConn{}
+@@ -209,7 +226,7 @@ func TestGetParamsRequest(t *testing.T) {
+ 	if !ok || code != KCmdCheckCameraParams {
+ 		t.Fatalf("code = %d ok = %v, want %d", code, ok, KCmdCheckCameraParams)
+ 	}
+-	want := []byte{10, 1, 2, 3, 4, 5, 6, 7, 13, 21, 50}
++	want := []byte{16, 1, 2, 3, 4, 5, 6, 7, 8, 13, 15, 21, 23, 24, 26, 47, 50}
+ 	if !bytes.Equal(payload, want) {
+ 		t.Fatalf("payload = %v, want %v", payload, want)
+ 	}
+@@ -340,6 +357,68 @@ func TestSetResolutionDoorbellV1Auto(t *testing.T) {
+ 	}
+ }
+ 
++func TestParseIRGroups(t *testing.T) {
++	for _, tt := range []struct {
++		payload []byte
++		want    IRGroups
++	}{
++		{[]byte{2, 1, 1, 2, 2}, IRGroups{Far: true}},
++		{[]byte{2, 1, 2, 2, 1}, IRGroups{Near: true}},
++		{[]byte{2, 1, 2, 2, 2}, IRGroups{}},
++	} {
++		got, err := parseIRGroups(tutk.HL(KCmdGetIRGroups+1, tt.payload))
++		if err != nil || *got != tt.want {
++			t.Errorf("%v = %+v, %v, want %+v", tt.payload, got, err, tt.want)
++		}
++	}
++	if _, err := parseIRGroups(tutk.HL(KCmdGetIRGroups+1, []byte{1, 1, 1})); !errors.Is(err, ErrNotSupported) {
++		t.Errorf("one group: err = %v, want ErrNotSupported", err)
++	}
++	for _, short := range [][]byte{nil, {2, 1, 1}} {
++		if _, err := parseIRGroups(tutk.HL(KCmdGetIRGroups+1, short)); err == nil || errors.Is(err, ErrNotSupported) {
++			t.Errorf("short payload %v: err = %v, want a plain error", short, err)
++		}
++	}
++}
++
++func TestSetIRGroups(t *testing.T) {
++	rc := &recordingConn{}
++	c := &Client{conn: rc}
++	if err := c.SetIRGroups(false, true); err == nil {
++		t.Error("no reply: err = nil, want error")
++	}
++	if want := tutk.HL(KCmdSetIRGroups, []byte{2, 1, 2, 2, 1}); !bytes.Equal(rc.lastWrite, want) {
++		t.Errorf("sent %x, want %x", rc.lastWrite, want)
++	}
++}
++
++func TestNightTrigger(t *testing.T) {
++	for _, v := range []byte{NightTriggerDusk, NightTriggerDark} {
++		if got, err := parseNightTrigger(tutk.HL(KCmdGetAutoSwitchNightType+1, []byte{v})); err != nil || got != v {
++			t.Errorf("parse %d = %d, %v", v, got, err)
++		}
++	}
++	if _, err := parseNightTrigger(tutk.HL(KCmdGetAutoSwitchNightType+1, []byte{0})); !errors.Is(err, ErrNotSupported) {
++		t.Errorf("value 0: err = %v, want ErrNotSupported", err)
++	}
++	if _, err := parseNightTrigger(tutk.HL(KCmdGetAutoSwitchNightType+1, nil)); err == nil || errors.Is(err, ErrNotSupported) {
++		t.Errorf("empty payload: err = %v, want a plain error", err)
++	}
++
++	rc := &recordingConn{}
++	c := &Client{conn: rc}
++	if err := c.SetNightTrigger(NightTriggerDark); err == nil {
++		t.Error("no reply: err = nil, want error")
++	}
++	if want := tutk.HL(KCmdSetAutoSwitchNightType, []byte{2}); !bytes.Equal(rc.lastWrite, want) {
++		t.Errorf("sent %x, want %x", rc.lastWrite, want)
++	}
++	rc.lastWrite = nil
++	if err := c.SetNightTrigger(3); err == nil || rc.lastWrite != nil {
++		t.Errorf("value 3: err = %v, sent %x", err, rc.lastWrite)
++	}
++}
++
+ func TestParseCruisePoints(t *testing.T) {
+ 	hl := tutk.HL(KCmdGetCruisePoints+1, []byte{2, 10, 90, 0, 10, 20, 0x0e, 0x01, 30}) // (10,90,10) (20,270,30)
+ 	got, err := parseCruisePoints(hl)

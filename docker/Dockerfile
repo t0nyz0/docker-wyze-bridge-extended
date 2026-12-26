@@ -10,8 +10,9 @@ ARG GO2RTC_REF=b8b47131def38d7a1553bbcdcbb95e4f038eb753
 WORKDIR /src
 ADD ${GO2RTC_REPO}#${GO2RTC_REF} /src
 COPY docker/patches/go2rtc-extended.patch /tmp/go2rtc-extended.patch
+COPY docker/patches/go2rtc-controls.patch /tmp/go2rtc-controls.patch
 RUN apk add --no-cache git && git apply --check /tmp/go2rtc-extended.patch && \
-    git apply --whitespace=error /tmp/go2rtc-extended.patch
+    git apply --whitespace=error /tmp/go2rtc-extended.patch /tmp/go2rtc-controls.patch
 RUN set -eu; \
     ARCH="${TARGETARCH:-$(go env GOARCH)}"; \
     if [ "$ARCH" = "arm" ]; then export GOARM=7; fi; \
