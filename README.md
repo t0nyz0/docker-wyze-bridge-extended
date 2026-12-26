@@ -1,5 +1,7 @@
 # Docker Wyze Bridge Extended
 
+[Unreleased candidate changes, settings and test limits](DOCS/EXTENDED-CANDIDATE.md)
+
 [![Pan v4 preview](https://img.shields.io/badge/Pan%20v4-preview-blue)](https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/tag/v5.7.0-extended.4) [![Docker Hub](https://img.shields.io/badge/Docker%20Hub-image-blue?logo=docker)](https://hub.docker.com/r/t0nyz/docker-wyze-bridge-extended) [![GHCR](https://img.shields.io/badge/GHCR-image-blue?logo=github)](https://github.com/users/t0nyz0/packages/container/package/docker-wyze-bridge-extended)
 
 **Linux/amd64 preview.** Version `5.7.0-extended.4` adds Bulb Cam Pan audio and siren controls. Automated tests passed. Both features still need physical Bulb Cam Pan validation. [Release notes and verified downloads](https://github.com/t0nyz0/docker-wyze-bridge-extended/releases/tag/v5.7.0-extended.4)
@@ -113,16 +115,16 @@ configure the path, the bridge routes based on the model.
 | Wyze Cam Pan v4 | `HL_PAN4` | Lake (Agora) | Verified on one physical Pan v4 in Extended, 4K HEVC (see [Lake cameras](#lake-cameras-hl_pan4-hl_bcp-me_wco3)) |
 | Wyze Bulb Cam Pan | `HL_BCP` | Lake (Agora) | Not tested yet, 2K HEVC |
 | Wyze Solar Cam Pan | `ME_WCO3` | Lake (Agora) | Not tested yet ([#141](https://github.com/IDisposable/docker-wyze-bridge/issues/141)) |
-| Wyze Cam Pan Duo | `GW_DUO` | WebRTC | Confirmed on FW 1.0.0.154 |
+| Wyze Cam Pan Duo | `GW_DUO` | Gwell P2P | Split lenses pending hardware validation |
 | Wyze Cam Outdoor | `WVOD1` | TUTK via base station | Should work |
 | Wyze Cam Outdoor V2 | `HL_WCO2` | TUTK | Should work |
 | Wyze Cam Doorbell V1 | `WYZEDB3` | TUTK | Needs support in go2rtc |
 | Wyze Cam Doorbell V2 (2K) | `HL_DB2` | TUTK | Confirmed |
 | Wyze Video Doorbell Pro | `GW_BE1` | WebRTC | **Confirmed 2026-04-20** |
 | Wyze Video Doorbell Pro 2 | `AN_RDB1` | WebRTC | Expected (same lineage) |
-| Wyze Video Doorbell Duo | `GW_DBD` | WebRTC | Expected (same lineage) |
+| Wyze Video Doorbell Duo | `GW_DBD` | Gwell P2P | Pending hardware validation |
 | Wyze Cam OG | `GW_GC1` | Gwell P2P | Confirmed (FW 1.1.0.123) |
-| Wyze Cam OG Telephoto 3X | `GW_GC2` | WebRTC | Unconfirmed |
+| Wyze Cam OG Telephoto 3X | `GW_GC2` | Gwell P2P | Unconfirmed |
 | Wyze Window Cam | `GW_WC` | Gwell P2P | LAN-direct |
 | Wyze Battery Cam Pro | `AN_RSCW` | — | Not supported |
 | Wyze Cam Floodlight Pro (2K) | `LD_CFP` | WebRTC | Confirmed |
@@ -217,7 +219,7 @@ picture can take 20 s or more.
 - **Bulb Cam Pan audio.** With audio enabled, the bridge waits up to
   two seconds after video for UID 3. If it never arrives, the stream
   stays video-only. Set `AUDIO=false` or use the per-camera switch to
-  disable audio. Pan v4 remains video-only. Lake has no talk-back or PTZ.
+  disable audio. Pan v4 remains video-only. Lake pan controls use the live session. Talk-back is unavailable.
 - **Bulb Cam Pan siren.** With `SIREN_ENABLED=true`, keep the stream
   open for both On and Off. The bridge sends each command over the
   live session. A successful write does not confirm the physical state.
