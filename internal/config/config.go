@@ -7,6 +7,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -98,6 +99,10 @@ type Config struct {
 	LanIPSweep   bool
 	LanIPRecheck time.Duration
 
+	// TUTKRemote lets go2rtc ask the TUTK servers for a camera that the
+	// LAN does not find, and connect to it over the internet.
+	TUTKRemote bool
+
 	// Recording
 	RecordAll      bool
 	RecordPath     string
@@ -166,25 +171,40 @@ type Config struct {
 	// SubstreamWidth > 0 adds a <cam>_sub stream per camera that go2rtc
 	// transcodes to this width on demand. 0 is off.
 	SubstreamWidth int
+	// SubstreamCodec "h264" adds a <cam>_sub stream per camera with no
+	// SubstreamWidth: an H.264 transcode in the size of the main stream.
+	// Another value is off.
+	SubstreamCodec string
 	// Substream adds a <cam>_sub stream to each TUTK or WebRTC camera
-	// with no SubstreamWidth: the SD channel, or a copy of the WebRTC
-	// stream.
+	// with no SubstreamWidth or SubstreamCodec: the SD channel, or a copy
+	// of the WebRTC stream.
 	Substream bool
 	// noSubstreamPresets is set by DisableSubstreams: go2rtc has no
 	// substream presets, so a WebRTC substream is always a copy.
 	noSubstreamPresets bool
 
+	// SplitLenses adds a <cam>_lens<N> stream for each lens of a camera
+	// that sends the pictures of its lenses in one picture.
+	SplitLenses bool
+
 	// ONVIF server: one device per camera, all on ONVIFPort under
 	// /onvif/<cam_name>/. ONVIFUsername empty means the stream or
 	// bridge user (cmd/wyze-bridge/onvif.go).
-	ONVIFEnabled   bool
-	ONVIFPort      int
-	ONVIFDiscovery bool
-	ONVIFUsername  string
-	ONVIFPassword  string
+	ONVIFEnabled bool
+	ONVIFPort    int
+	// ONVIFCameraPorts gives each device a port of its own above ONVIFPort.
+	ONVIFCameraPorts bool
+	ONVIFDiscovery   bool
+	ONVIFUsername    string
+	ONVIFPassword    string
 
 	// Per-camera overrides keyed by normalized camera name (UPPER_CASE)
 	CamOverrides map[string]CamOverride
+
+	// saved are the options from the camera pages, with the same keys; see
+	// saved.go.
+	savedMu sync.RWMutex
+	saved   map[string]CamOverride
 
 	// Refresh interval for Wyze API camera list
 	RefreshInterval time.Duration
@@ -197,9 +217,15 @@ type CamOverride struct {
 	Record         *bool
 	RecordCmd      *string // per-camera RECORD_CMD_<CAM> — overrides global
 	WebRTCProfile  *string // per-camera WEBRTC_PROFILE_<CAM>
+	RTSPURL        *string // per-camera RTSP_URL_<CAM>: the camera's own RTSP server
 	ONVIFPort      *int    // per-camera ONVIF_PORT_<CAM>: a port of its own
 	SubstreamWidth *int    // per-camera SUBSTREAM_WIDTH_<CAM>; 0 is off
+	SubstreamCodec *string // per-camera SUBSTREAM_CODEC_<CAM>; "none" is off
 	Substream      *bool   // per-camera SUBSTREAM_<CAM>
+	SplitLenses    *bool   // per-camera SPLIT_LENSES_<CAM>
+	AutoWake       *bool   // per-camera AUTO_WAKE_<CAM>
+	Snapshot       *bool   // saved on the camera's page only; see SNAPSHOT_CAMERAS
+	PTZInvert      string  // per-camera PTZ_INVERT_<CAM>; "" is the rule of the model
 }
 
 // Load reads configuration from environment variables, Docker secrets,
@@ -270,6 +296,8 @@ func Load() (*Config, error) {
 		LanIPSweep:   envBool("LAN_IP_SWEEP", true),
 		LanIPRecheck: envDuration("LAN_IP_RECHECK", 2*time.Minute),
 
+		TUTKRemote: envBool("TUTK_REMOTE", false),
+
 		// Recording — default under /media/recordings so bare-Docker
 		// users can mount a single host directory at /media and get
 		// both recordings and snapshots. HA addon scopes its shared
@@ -311,14 +339,12 @@ func Load() (*Config, error) {
 		LogLevel:        parseLogLevel(env("LOG_LEVEL", "info")),
 		ForceIOTCDetail: envBool("FORCE_IOTC_DETAIL", false),
 
-		// Gwell (IoTVideo) P2P sidecar for OG-family cameras
-		// (GW_GC1 / GW_GC2). Doorbell-lineage Gwell models
-		// (GW_BE1 / GW_DBD) stream via go2rtc's native Wyze WebRTC
-		// handler instead and don't need gwell-proxy at all; see
-		// internal/wyzeapi/models.go IsWebRTCStreamer. Default on:
-		// the sidecar starts with the bridge and is idle until go2rtc
-		// asks it for an OG camera. GWELL_ENABLED=false skips Gwell
-		// cameras in discovery and does not start the sidecar.
+		// Gwell (IoTVideo) P2P sidecar for the GW_ cameras except the
+		// Doorbell Pro (GW_BE1); see internal/wyzeapi/models.go.
+		// Default on: the sidecar starts with the bridge and is idle
+		// until go2rtc asks it for a camera. GWELL_ENABLED=false does
+		// not start the sidecar: a Gwell camera then uses WebRTC, or
+		// is skipped when it has no WebRTC route.
 		GwellEnabled:        envBool("GWELL_ENABLED", true),
 		GwellBinary:         env("GWELL_BINARY", ""),
 		GwellPort:           envInt("GWELL_PORT", DefaultGwellPort),
@@ -333,9 +359,12 @@ func Load() (*Config, error) {
 		ModelOverrides:      env("MODEL_OVERRIDES", ""),
 		WebRTCProfile:       env("WEBRTC_PROFILE", ""),
 		SubstreamWidth:      EvenWidth(envInt("SUBSTREAM_WIDTH", 0)),
+		SubstreamCodec:      env("SUBSTREAM_CODEC", ""),
 		Substream:           envBool("SUBSTREAM", false),
+		SplitLenses:         envBool("SPLIT_LENSES", true),
 		ONVIFEnabled:        envBool("ONVIF_ENABLED", false),
 		ONVIFPort:           envInt("ONVIF_PORT", 8600),
+		ONVIFCameraPorts:    envBool("ONVIF_CAMERA_PORTS", false),
 		ONVIFDiscovery:      envBool("ONVIF_DISCOVERY", true),
 		ONVIFUsername:       env("ONVIF_USERNAME", ""),
 		ONVIFPassword:       env("ONVIF_PASSWORD", ""),
@@ -383,17 +412,28 @@ func (c *Config) CamQuality(camName string) string {
 
 // CamAudio returns the effective audio setting for a camera.
 func (c *Config) CamAudio(camName string) bool {
-	key := normalizeCamName(camName)
-	if ov, ok := c.CamOverrides[key]; ok && ov.Audio != nil {
+	if ov := c.override(camName); ov.Audio != nil {
 		return *ov.Audio
 	}
 	return c.Audio
 }
 
+// CamSnapshot says whether the scheduled snapshots include the camera: its
+// saved option, else SNAPSHOT_CAMERAS. ok is false when neither is set.
+func (c *Config) CamSnapshot(camName string) (on, ok bool) {
+	if ov := c.override(camName); ov.Snapshot != nil {
+		return *ov.Snapshot, true
+	}
+	if len(c.SnapshotCameras) == 0 {
+		return false, false
+	}
+	key := normalizeCamName(camName)
+	return slices.ContainsFunc(c.SnapshotCameras, func(s string) bool { return normalizeCamName(s) == key }), true
+}
+
 // CamRecord returns the effective record setting for a camera.
 func (c *Config) CamRecord(camName string) bool {
-	key := normalizeCamName(camName)
-	if ov, ok := c.CamOverrides[key]; ok && ov.Record != nil {
+	if ov := c.override(camName); ov.Record != nil {
 		return *ov.Record
 	}
 	return c.RecordAll
@@ -406,6 +446,15 @@ func (c *Config) CamWebRTCProfile(camName string) string {
 		return *ov.WebRTCProfile
 	}
 	return c.WebRTCProfile
+}
+
+// CamRTSPURL returns the URL of the camera's own RTSP server, or "". It has
+// the login of the camera: do not log it.
+func (c *Config) CamRTSPURL(camName string) string {
+	if ov := c.CamOverrides[normalizeCamName(camName)]; ov.RTSPURL != nil {
+		return *ov.RTSPURL
+	}
+	return ""
 }
 
 // DefaultGwellPort is gwell-proxy's HTTP port when GWELL_PORT is unset.
@@ -429,21 +478,99 @@ func (c *Config) CamONVIFPort(camName string) (int, bool) {
 }
 
 // CamSubstreamWidth returns the width of the camera's substream; 0 is
-// no substream.
+// no substream of a set width. The camera's own codec setting wins over
+// the width for all cameras.
 func (c *Config) CamSubstreamWidth(camName string) int {
-	if ov, ok := c.CamOverrides[normalizeCamName(camName)]; ok && ov.SubstreamWidth != nil {
+	ov := c.override(camName)
+	if ov.SubstreamWidth != nil {
 		return *ov.SubstreamWidth
+	}
+	if ov.SubstreamCodec != nil && isH264(*ov.SubstreamCodec) {
+		return 0
 	}
 	return c.SubstreamWidth
 }
 
+// CamFullSubstream says whether the camera wants an H.264 substream in
+// the size of its main stream. CamSubstreamWidth wins when it is above 0.
+func (c *Config) CamFullSubstream(camName string) bool {
+	if c.noSubstreamPresets || c.CamSubstreamWidth(camName) > 0 {
+		return false
+	}
+	if ov := c.override(camName); ov.SubstreamCodec != nil {
+		return isH264(*ov.SubstreamCodec)
+	}
+	return isH264(c.SubstreamCodec)
+}
+
+// FullSubstreams says whether SUBSTREAM_CODEC asks for H.264 for a camera.
+func (c *Config) FullSubstreams() bool {
+	if c.noSubstreamPresets {
+		return false
+	}
+	on := isH264(c.SubstreamCodec)
+	for _, ov := range c.CamOverrides {
+		on = on || (ov.SubstreamCodec != nil && isH264(*ov.SubstreamCodec))
+	}
+	return on
+}
+
+func isH264(codec string) bool {
+	return strings.EqualFold(strings.TrimSpace(codec), "h264")
+}
+
 // CamSubstream says whether the camera wants a substream from its SD
-// channel. CamSubstreamWidth wins when it is above 0.
+// channel. CamSubstreamWidth and CamFullSubstream win.
 func (c *Config) CamSubstream(camName string) bool {
-	if ov, ok := c.CamOverrides[normalizeCamName(camName)]; ok && ov.Substream != nil {
+	if ov := c.override(camName); ov.Substream != nil {
 		return *ov.Substream
 	}
 	return c.Substream
+}
+
+// Values of PTZ_INVERT_<CAM>: turn the pan/tilt directions around always,
+// never, or as the flip settings of the camera ask for.
+const (
+	PTZInvertYes    = "yes"
+	PTZInvertNo     = "no"
+	PTZInvertFollow = "follow"
+)
+
+// CamAutoWake returns AUTO_WAKE_<CAM>; ok is false when it is not set.
+func (c *Config) CamAutoWake(camName string) (on, ok bool) {
+	if ov := c.override(camName); ov.AutoWake != nil {
+		return *ov.AutoWake, true
+	}
+	return false, false
+}
+
+// CamPTZInvert returns PTZ_INVERT_<CAM>, or "" when it is not set.
+func (c *Config) CamPTZInvert(camName string) string {
+	return c.override(camName).PTZInvert
+}
+
+func parsePTZInvert(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "yes", "true", "1", "on":
+		return PTZInvertYes
+	case "no", "false", "0", "off":
+		return PTZInvertNo
+	case "follow":
+		return PTZInvertFollow
+	}
+	return ""
+}
+
+// CamSplitLenses says whether each lens of the camera gets a stream of its
+// own. The streams need a go2rtc preset.
+func (c *Config) CamSplitLenses(camName string) bool {
+	if c.noSubstreamPresets {
+		return false
+	}
+	if ov := c.override(camName); ov.SplitLenses != nil {
+		return *ov.SplitLenses
+	}
+	return c.SplitLenses
 }
 
 // MaxSubstreamWidth caps SUBSTREAM_WIDTH. The preset's 1.2 Mbps and
@@ -483,21 +610,15 @@ func (c *Config) SubstreamWidths() []int {
 const WebRTCSubstreamWidth = 640
 
 // PresetWidths returns each width go2rtc needs a substream preset for:
-// SubstreamWidths, plus WebRTCSubstreamWidth when SUBSTREAM is on for a
-// camera.
+// SubstreamWidths and WebRTCSubstreamWidth, because a user can turn on the
+// substream of a camera while go2rtc runs.
 func (c *Config) PresetWidths() []int {
 	widths := c.SubstreamWidths()
 	if c.noSubstreamPresets || slices.Contains(widths, WebRTCSubstreamWidth) {
 		return widths
 	}
-	sub := c.Substream
-	for _, ov := range c.CamOverrides {
-		sub = sub || (ov.Substream != nil && *ov.Substream)
-	}
-	if sub {
-		widths = append(widths, WebRTCSubstreamWidth)
-		slices.Sort(widths)
-	}
+	widths = append(widths, WebRTCSubstreamWidth)
+	slices.Sort(widths)
 	return widths
 }
 
@@ -506,8 +627,8 @@ func (c *Config) SubstreamPresets() bool {
 	return !c.noSubstreamPresets
 }
 
-// DisableSubstreams turns off the substreams that need a go2rtc
-// preset, for a go2rtc the bridge does not configure.
+// DisableSubstreams turns off the substreams and lens streams that need a
+// go2rtc preset, for a go2rtc the bridge does not configure.
 func (c *Config) DisableSubstreams() {
 	c.noSubstreamPresets = true
 	c.SubstreamWidth = 0

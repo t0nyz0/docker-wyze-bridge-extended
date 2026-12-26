@@ -53,6 +53,7 @@ type LakeSession struct {
 	Key      string // media key, 32 characters
 	Salt     []byte // media salt, 32 bytes
 
+	Codec      string
 	Resolution string // camera::resolution value of the top resolution
 	Sealed     bool   // the camera takes encrypted data stream commands only
 }
@@ -75,6 +76,10 @@ func (c *Client) GetLakeSession(ctx context.Context, mac, model string) (*LakeSe
 	session.Resolution = spec.LakeResolution
 	if session.Resolution == "" {
 		session.Resolution = lakeDefaultResolution
+	}
+	session.Codec = spec.LakeCodec
+	if session.Codec == "" {
+		session.Codec = "h265"
 	}
 	session.Sealed = spec.LakeSealed
 	return session, nil
@@ -186,6 +191,12 @@ func lakeStreamParams(resp map[string]any) (map[string]any, error) {
 	stream, _ := list[0].(map[string]any)
 	if p := getString(stream, "provider"); p != lakeProvider {
 		return nil, fmt.Errorf("get-streams: provider %q, not lake", p)
+	}
+	// A sleeping battery camera reports iot-state 0, so only iot-power
+	// says that the camera is off.
+	property, _ := stream["property"].(map[string]any)
+	if on := optBool(property["iot-device::iot-power"]); on != nil && !*on {
+		return nil, errors.New("the camera is off; turn it on first")
 	}
 	params, _ := stream["params"].(map[string]any)
 	if mode := getInt(params, "encryption_mode"); mode != lakeEncryptionMode {

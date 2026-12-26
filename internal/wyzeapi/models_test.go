@@ -39,6 +39,22 @@ func TestCameraInfo_StreamURLVerbose(t *testing.T) {
 	}
 }
 
+func TestCameraInfo_StreamURLRemote(t *testing.T) {
+	cam := CameraInfo{LanIP: "192.168.1.10", P2PID: "UID", MAC: "AABBCCDDEEFF", DTLS: true}
+	if strings.Contains(cam.StreamURL("hd"), "remote") {
+		t.Error("remote set without TUTKRemote")
+	}
+	TUTKRemote.Store(true)
+	t.Cleanup(func() { TUTKRemote.Store(false) })
+	if !strings.Contains(cam.StreamURL("hd"), "&remote=true") {
+		t.Error("TUTKRemote did not add remote=true")
+	}
+	cam.DTLS = false
+	if strings.Contains(cam.StreamURL("hd"), "remote") {
+		t.Error("remote set for a camera without DTLS")
+	}
+}
+
 func TestCameraInfo_StreamURL(t *testing.T) {
 	cam := CameraInfo{
 		LanIP: "192.168.1.10",
@@ -121,9 +137,11 @@ func TestCameraInfo_IsGwellP2P(t *testing.T) {
 	}{
 		{"GW_WC", true},
 		{"GW_GC1", true},
-		{"GW_GC2", false},
+		{"GW_GC2", true},
 		{"GW_BE1", false},
-		{"GW_DBD", false},
+		{"GW_DBD", true},
+		{"GW_PANOG", true},
+		{"GW_NEW", true}, // not registered
 		{"HL_CAM4", false},
 	}
 	for _, tt := range tests {
@@ -142,11 +160,13 @@ func TestCameraInfo_IsWebRTCStreamer(t *testing.T) {
 		want  bool
 	}{
 		{"doorbell pro always webrtc", "GW_BE1", "", true},
-		{"doorbell duo always webrtc", "GW_DBD", "10.0.0.1", true},
+		{"doorbell duo is not webrtc", "GW_DBD", "", false},
 		{"OG with LAN IP is not webrtc", "GW_GC1", "10.0.0.7", false},
 		{"OG with empty IP is not webrtc", "GW_GC1", "", false},
 		{"OG with 0.0.0.0 is not webrtc", "GW_GC1", "0.0.0.0", false},
-		{"OG 3X with empty IP is webrtc", "GW_GC2", "", true},
+		{"OG 3X with empty IP is not webrtc", "GW_GC2", "", false},
+		{"unknown GW_ code is not webrtc", "GW_NEW", "", false},
+		{"battery doorbell is lake", "ME_DB1", "", false},
 		{"TUTK camera is not webrtc", "HL_CAM4", "10.0.0.5", false},
 		{"bulb cam is webrtc", "HL_BC", "10.0.0.8", true},
 		{"pan v4 is lake", "HL_PAN4", "", false},
@@ -199,18 +219,43 @@ func TestCameraInfo_FloodlightPro_IsWebRTC(t *testing.T) {
 	}
 }
 
-func TestCameraInfo_PanDuo_IsWebRTC(t *testing.T) {
-	// Cam Pan Duo (GW_DUO) streams over WebRTC via mars-webcsrv (same
-	// as Doorbell Pro). NOT Gwell-P2P, NOT TUTK.
+func TestCameraInfo_PanDuo_IsGwell(t *testing.T) {
 	pd := CameraInfo{Model: "GW_DUO", LanIP: ""}
-	if pd.IsGwell() {
-		t.Error("GW_DUO must not be classified as Gwell")
-	}
-	if !pd.IsWebRTCStreamer() {
-		t.Error("GW_DUO should be a WebRTC streamer")
+	if !pd.IsGwell() || pd.IsWebRTCStreamer() || !pd.HasWebRTCRoute() {
+		t.Errorf("GW_DUO: gwell=%v webrtc=%v route=%v, want true false true", pd.IsGwell(), pd.IsWebRTCStreamer(), pd.HasWebRTCRoute())
 	}
 	if got, want := pd.ModelName(), "Cam Pan Duo"; got != want {
 		t.Errorf("ModelName(GW_DUO) = %q, want %q", got, want)
+	}
+}
+
+func TestModelSpecFor_UnknownGwellCode(t *testing.T) {
+	saved := make(map[string]ModelSpec, len(modelRegistry))
+	maps.Copy(saved, modelRegistry)
+	t.Cleanup(func() { modelRegistry = saved })
+
+	c := CameraInfo{Model: "GW_NEW"}
+	if !c.IsGwell() || c.IsTutkStreamer() || c.ModelName() != "GW_NEW" {
+		t.Errorf("GW_NEW: gwell=%v tutk=%v name=%q", c.IsGwell(), c.IsTutkStreamer(), c.ModelName())
+	}
+	if other := (CameraInfo{Model: "XX_NEW"}); !other.IsTutkStreamer() {
+		t.Error("XX_NEW is not TUTK")
+	}
+	// An override keeps the default route unless it changes it.
+	ApplyModelOverrides("GW_NEW:is_pan=true;GW_DUO:is_webrtc=true")
+	if !c.IsGwellP2P() || !c.IsPanCam() {
+		t.Errorf("override of GW_NEW lost the route: %+v", ModelSpecFor("GW_NEW"))
+	}
+	if !(CameraInfo{Model: "GW_DUO"}).IsWebRTCStreamer() {
+		t.Error("GW_DUO:is_webrtc=true does not select WebRTC")
+	}
+}
+
+func TestModelBatteryDoorbell(t *testing.T) {
+	c := CameraInfo{Model: "ME_DB1"}
+	spec := ModelSpecFor("ME_DB1")
+	if !c.IsLakeStreamer() || !c.IsDoorbell() || !c.HasBattery() || !spec.LakeWakeup || spec.LakeSealed || spec.LakeResolution != "hd" {
+		t.Errorf("ME_DB1 = %+v", spec)
 	}
 }
 
@@ -355,20 +400,35 @@ func TestGwellLenses(t *testing.T) {
 	maps.Copy(saved, modelRegistry)
 	t.Cleanup(func() { modelRegistry = saved })
 
-	for model, want := range map[string]int{"GW_DUO": 2, "GW_GC1": 1, "GW_BE1": 0, "HL_CAM4": 0} {
+	for model, want := range map[string]int{"GW_DUO": 2, "GW_GC1": 1, "GW_BE1": 1, "GW_GC2": 0, "HL_CAM4": 0} {
 		if got := (CameraInfo{Model: model}).GwellLenses(); got != want {
 			t.Errorf("%s: %d, want %d", model, got, want)
 		}
 	}
-	if errs := ApplyModelOverrides("GW_BE1:gwell_lenses=1"); len(errs) != 0 {
-		t.Fatal(errs)
-	}
 	be1 := CameraInfo{Model: "GW_BE1"}
-	if be1.GwellLenses() != 1 || !be1.IsWebRTCStreamer() {
-		t.Errorf("override: lenses %d webrtc %v", be1.GwellLenses(), be1.IsWebRTCStreamer())
+	if errs := ApplyModelOverrides("GW_BE1:gwell_lenses=0"); len(errs) != 0 || be1.GwellLenses() != 0 || !be1.IsWebRTCStreamer() {
+		t.Errorf("override: %v lenses %d webrtc %v", errs, be1.GwellLenses(), be1.IsWebRTCStreamer())
 	}
 	if errs := ApplyModelOverrides("GW_BE1:gwell_lenses=3"); len(errs) != 1 {
 		t.Errorf("gwell_lenses=3: %v", errs)
+	}
+}
+
+func TestStackedLenses(t *testing.T) {
+	saved := make(map[string]ModelSpec, len(modelRegistry))
+	maps.Copy(saved, modelRegistry)
+	t.Cleanup(func() { modelRegistry = saved })
+
+	if errs := ApplyModelOverrides("GW_DBD:stacked_lenses=2"); len(errs) != 0 {
+		t.Fatal(errs)
+	}
+	for model, want := range map[string]int{"GW_DUO": 2, "GW_DBD": 2, "GW_GC1": 0} {
+		if got := (CameraInfo{Model: model}).StackedLenses(); got != want {
+			t.Errorf("%s: %d, want %d", model, got, want)
+		}
+	}
+	if errs := ApplyModelOverrides("GW_GC1:stacked_lenses=3"); len(errs) != 1 {
+		t.Errorf("stacked_lenses=3: %v", errs)
 	}
 }
 
@@ -397,8 +457,60 @@ func TestLakeOverride(t *testing.T) {
 	if s := ModelSpecFor("GW_GC1"); s.LakeResolution != "1080p" || !s.LakeSealed || !s.LakeWakeup {
 		t.Errorf("spec %+v", s)
 	}
+	if !c.SendsHEVC() {
+		t.Error("a Lake camera sends H.265 when no codec is set")
+	}
+	if errs := ApplyModelOverrides("GW_GC1:lake_codec=H264"); len(errs) > 0 || c.SendsHEVC() || ModelSpecFor("GW_GC1").LakeCodec != "h264" {
+		t.Errorf("lake_codec=H264: %v, %+v", errs, ModelSpecFor("GW_GC1"))
+	}
+	if errs := ApplyModelOverrides("GW_GC1:lake_codec=vp9"); len(errs) != 1 {
+		t.Errorf("lake_codec=vp9: %v", errs)
+	}
 	ApplyModelOverrides("GW_GC1:is_lake=false")
 	if c.IsLakeStreamer() || !c.IsGwellP2P() {
 		t.Error("GW_GC1 did not go back to Gwell P2P")
+	}
+}
+
+func TestLakeCommandsByFirmware(t *testing.T) {
+	for _, tc := range []struct {
+		model, fw string
+		siren     bool
+		light     string
+	}{
+		{"HL_BCP", "", true, "floodlight::on"},
+		{"HL_PAN4", "4.70.0.920", false, "spotlight::on"},
+		{"HL_PAN4", "4.69.9.9999", false, ""},
+		{"ME_WCO3", "2.0.0.1159", false, ""},
+		{"ME_WCO3", "2.0.0.1160", false, "spotlight::on"},
+		{"ME_WCO3", "2.0.1.5", true, "spotlight::on"},
+		{"ME_WCO3", "", false, ""},
+		{"ME_DB1", "1.0.0.1708", true, ""},
+		{"ME_DB1", "1.0.0", false, ""},
+		{"HL_CAM4", "99.0.0.0", false, ""},
+	} {
+		c := CameraInfo{Model: tc.model, FWVersion: tc.fw}
+		if c.HasLakeSiren() != tc.siren || c.LakeLight() != tc.light {
+			t.Errorf("%s %q: siren %v light %q", tc.model, tc.fw, c.HasLakeSiren(), c.LakeLight())
+		}
+	}
+}
+
+func TestBatteryOverride(t *testing.T) {
+	saved := modelRegistry["GW_BE1"]
+	t.Cleanup(func() {
+		modelRegistry["GW_BE1"] = saved
+		delete(modelRegistry, "ME_TEST")
+	})
+
+	if errs := ApplyModelOverrides("ME_TEST:is_webrtc=true,is_battery=true;GW_BE1:is_battery=false"); len(errs) > 0 {
+		t.Fatal(errs)
+	}
+	if !(CameraInfo{Model: "ME_TEST"}).HasBattery() {
+		t.Error("is_battery=true gave no battery")
+	}
+	be1 := CameraInfo{Model: "GW_BE1"}
+	if be1.HasBattery() || !be1.IsWebRTCStreamer() {
+		t.Error("is_battery=false did not clear the battery alone")
 	}
 }

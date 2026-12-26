@@ -6,6 +6,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -33,6 +34,11 @@ type StateFile struct {
 	// (Settings page, detail page, MQTT). A camera without one gets
 	// QUALITY_<CAM> or QUALITY.
 	Qualities map[string]string `json:"qualities,omitempty"`
+	// CameraOptions are the options saved on the camera pages, keyed by MAC
+	// and then by option. See camera.Manager.SetOption.
+	CameraOptions map[string]map[string]string `json:"camera_options,omitempty"`
+	// Stopped are the MACs of the cameras that the user stopped.
+	Stopped []string `json:"stopped,omitempty"`
 	// Rules are the WebUI's runtime camera rules (network scope, name /
 	// MAC / model lists), applied after the env filters on every
 	// discovery. See camera.Manager.SetRules.
@@ -40,7 +46,10 @@ type StateFile struct {
 	// HAStreamCameras maps MAC to the HA Generic Camera config entry
 	// the bridge made for it (HA_STREAM_CAMERAS).
 	HAStreamCameras map[string]string `json:"ha_stream_cameras,omitempty"`
-	Updated         time.Time         `json:"updated"`
+	// ONVIFPorts maps the MAC of an ONVIF device to the port the bridge
+	// gave it (ONVIF_CAMERA_PORTS).
+	ONVIFPorts map[string]int `json:"onvif_ports,omitempty"`
+	Updated    time.Time      `json:"updated"`
 
 	writeMu sync.Mutex
 }
@@ -133,6 +142,22 @@ func (sf *StateFile) SetQualities(saved map[string]string) {
 	sf.writeMu.Unlock()
 }
 
+// SetCameraOptions replaces the saved options under the same lock Save uses.
+// The caller does not write to the maps after the call.
+func (sf *StateFile) SetCameraOptions(saved map[string]map[string]string) {
+	sf.writeMu.Lock()
+	sf.CameraOptions = saved
+	sf.writeMu.Unlock()
+}
+
+// SetStopped replaces the list of stopped cameras under the same lock Save
+// uses.
+func (sf *StateFile) SetStopped(macs []string) {
+	sf.writeMu.Lock()
+	sf.Stopped = slices.Clone(macs)
+	sf.writeMu.Unlock()
+}
+
 // SetHAStreamCameras replaces the MAC to config entry map under the
 // same lock Save uses. An empty map clears the field from the file.
 func (sf *StateFile) SetHAStreamCameras(entries map[string]string) {
@@ -142,6 +167,14 @@ func (sf *StateFile) SetHAStreamCameras(entries map[string]string) {
 	} else {
 		sf.HAStreamCameras = maps.Clone(entries)
 	}
+	sf.writeMu.Unlock()
+}
+
+// SetONVIFPorts replaces the MAC to ONVIF port map under the same lock
+// Save uses.
+func (sf *StateFile) SetONVIFPorts(ports map[string]int) {
+	sf.writeMu.Lock()
+	sf.ONVIFPorts = maps.Clone(ports)
 	sf.writeMu.Unlock()
 }
 
